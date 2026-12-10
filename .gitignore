@@ -1,0 +1,52 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Virtual environments (venv / uv)
+venv/
+.venv/
+env/
+.env/
+ENV/
+
+# Environment variables & secrets
+.env
+.env.*
+
+# IDE
+.idea/
+.vscode/
+*.iml
+
+# Strelka runtime artifacts
+/strelka/
+*.log
+*.db
+*.sqlite
+*.sqlite3
+
+# Testing & caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.nicegui/
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# AI Studio workspace template files (excluded from repo)
+node_modules/
+build/
+dist/
+coverage/
+bun.lock
+index.html
+metadata.json
+package.json
+src/index.css
+src/main.tsx
+tsconfig.json
+src/App.tsx
+vite.config.ts
