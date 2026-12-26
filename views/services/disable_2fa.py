@@ -99,7 +99,7 @@ def disable_two_factor_page(request: Request, token: str = ""):
                             notify_error(msg, request=request)
                             return
 
-                        notify_info(t("auth.two_factor_reset_sent", request=request))
+                        notify_info(t("auth.mail_sent", request=request))
 
                     email_input.on("keydown.enter", handle_request)
                     password_input.on("keydown.enter", handle_request)

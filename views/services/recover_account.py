@@ -14,6 +14,7 @@ from services.users import (
     request_account_recovery,
 )
 from . import (
+    loading_scope,
     notify_error,
     notify_info,
     notify_success,
@@ -76,7 +77,8 @@ def recover_account_page(request: Request, token: str = ""):
                         req_state["last_email"] = entered_email
                         try:
                             payload = AccountRecoveryRequest(email=entered_email)
-                            await request_account_recovery(payload, base_url=str(request.base_url))
+                            with loading_scope(request_btn):
+                                await request_account_recovery(payload, base_url=str(request.base_url))
                         except (ValidationError, ServiceError) as exc:
                             msg = _localize_recovery_error(exc, request)
                             error_label.text = msg
@@ -99,11 +101,11 @@ def recover_account_page(request: Request, token: str = ""):
                             notify_error(msg, request=request)
                             return
 
-                        notify_info(t("auth.recover_requested", request=request))
+                        notify_info(t("auth.mail_sent", request=request))
 
                     email_input.on("keydown.enter", handle_request)
 
-                    ui.button(t("auth.recover_request_btn", request=request), on_click=handle_request).props(
+                    request_btn = ui.button(t("auth.recover_request_btn", request=request), on_click=handle_request).props(
                         "color=primary no-caps"
                     ).classes("w-full py-2 mb-3")
                     with ui.row().classes("w-full justify-between items-center text-xs text-slate-500"):

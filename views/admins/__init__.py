@@ -19,6 +19,7 @@ __all__ = [
     "render_kpi_skeleton",
     "render_loading_spinner",
     "render_table_skeleton",
+    "scroll_to_hash",
     "set_loading",
     "static_url",
     "t",
@@ -27,7 +28,7 @@ __all__ = [
 ]
 
 # import modules
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from fastapi import Request
 from typing import Any
@@ -57,6 +58,7 @@ from .. import (
     render_kpi_skeleton,
     render_loading_spinner,
     render_table_skeleton,
+    scroll_to_hash,
     set_loading,
     static_url,
     t,
@@ -92,6 +94,13 @@ def admin_layout(
     request: Request | None = None,
     user: Any = None,
     menu_items: Sequence[dict[str, Any]] | None = None,
+    show_footer: bool = False,
+    footer_text: str | None = None,
+    footer_class: str = "bg-white text-slate-500 border-t border-slate-200 px-6 py-3",
+    show_powered_by: bool = True,
+    footer_links: Sequence[dict[str, Any]] | None = None,
+    footer_slot: Callable[[], Any] | None = None,
+    header_right_slot: Callable[[], Any] | None = None,
     **kwargs,
 ) -> Iterator[Any]:
     resolved_user = user if user is not None else get_request_user(request)
@@ -105,6 +114,13 @@ def admin_layout(
         request=request,
         user=resolved_user,
         menu_items=resolved_menu,
+        show_footer=show_footer,
+        footer_text=footer_text,
+        footer_class=footer_class,
+        show_powered_by=show_powered_by,
+        footer_links=footer_links,
+        footer_slot=footer_slot,
+        header_right_slot=header_right_slot,
         **kwargs,
     ) as handle:
         yield handle

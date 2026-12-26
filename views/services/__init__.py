@@ -18,8 +18,10 @@ __all__ = [
     "render_kpi_cards",
     "render_kpi_skeleton",
     "render_loading_spinner",
+    "render_oauth_buttons",
     "render_table_skeleton",
     "sanitize_next_url",
+    "scroll_to_hash",
     "service_dashboard_layout",
     "service_layout",
     "service_page",
@@ -32,10 +34,12 @@ __all__ = [
 ]
 
 # import modules
-from collections.abc import Iterator, Sequence
+import base64
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from fastapi import Request
 from typing import Any
+from services.oauth import get_oauth_login_path
 from strelka.views import (
     collect_menu_paths,
     get_registered_service_menus,
@@ -64,6 +68,7 @@ from .. import (
     render_loading_spinner,
     render_table_skeleton,
     sanitize_next_url,
+    scroll_to_hash,
     service_layout,
     set_loading,
     sidebar_layout,
@@ -102,6 +107,13 @@ def service_dashboard_layout(
     request: Request | None = None,
     user: Any = None,
     menu_items: Sequence[dict[str, Any]] | None = None,
+    show_footer: bool = False,
+    footer_text: str | None = None,
+    footer_class: str = "bg-white text-slate-500 border-t border-slate-200 px-6 py-3",
+    show_powered_by: bool = True,
+    footer_links: Sequence[dict[str, Any]] | None = None,
+    footer_slot: Callable[[], Any] | None = None,
+    header_right_slot: Callable[[], Any] | None = None,
     **kwargs,
 ) -> Iterator[Any]:
     resolved_user = user if user is not None else get_request_user(request)
@@ -118,6 +130,13 @@ def service_dashboard_layout(
         back_label=t("nav.home", request=request),
         request=request,
         user=resolved_user,
+        show_footer=show_footer,
+        footer_text=footer_text,
+        footer_class=footer_class,
+        show_powered_by=show_powered_by,
+        footer_links=footer_links,
+        footer_slot=footer_slot,
+        header_right_slot=header_right_slot,
         **kwargs,
     ) as handle:
         yield handle
@@ -171,3 +190,124 @@ def service_page(
         forbidden_redirect_seconds=forbidden_redirect_seconds,
         **kwargs,
     )
+
+
+_OAUTH_SVG_ICONS: dict[str, str] = {
+    "google": (
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">'
+        '<path fill="#EA4335" d="M12 10.2v3.9h5.5c-.2 1.3-.9 2.4-2 3.1l3.2 2.5c1.9-1.7 3-4.3 3-7.3 0-.7-.1-1.4-.2-2.2H12z"/>'
+        '<path fill="#4285F4" d="M12 22c2.7 0 5-.9 6.7-2.4l-3.2-2.5c-.9.6-2.1 1-3.5 1-2.7 0-4.9-1.8-5.7-4.2H3v2.6C4.7 19.9 8.1 22 12 22z"/>'
+        '<path fill="#FBBC05" d="M6.3 13.9c-.2-.6-.3-1.2-.3-1.9s.1-1.3.3-1.9V7.5H3C2.4 8.9 2 10.4 2 12s.4 3.1 1 4.5l3.3-2.6z"/>'
+        '<path fill="#34A853" d="M12 5.9c1.5 0 2.8.5 3.9 1.5l2.9-2.9C17 2.9 14.7 2 12 2 8.1 2 4.7 4.1 3 7.5l3.3 2.6c.8-2.4 3-4.2 5.7-4.2z"/>'
+        "</svg>"
+    ),
+    "naver": (
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">'
+        '<path fill="#03C75A" d="M16.273 12.845 7.376 0H0v24h7.727V11.155L16.624 24H24V0h-7.727v12.845z"/>'
+        "</svg>"
+    ),
+    "kakao": (
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">'
+        '<path fill="#191919" d="M12 3C6.477 3 2 6.463 2 10.735c0 2.742 1.819 5.151 4.557 6.519l-1.157 4.287'
+        'a.5.5 0 0 0 .764.54l5.025-3.329c.267.02.537.03.811.03 5.523 0 10-3.463 10-7.735S17.523 3 12 3z"/>'
+        "</svg>"
+    ),
+    "github": (
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">'
+        '<path fill="#181717" d="M12 .5C5.648.5.5 5.648.5 12c0 5.084 3.292 9.395 7.86 10.916.575.106.785-.25.785-.556'
+        ' 0-.274-.01-1.001-.015-1.965-3.197.694-3.872-1.54-3.872-1.54-.522-1.328-1.276-1.681-1.276-1.681-1.044-.713.08-.699.08-.699'
+        ' 1.154.082 1.761 1.185 1.761 1.185 1.026 1.758 2.692 1.25 3.347.956.104-.743.402-1.25.73-1.538-2.553-.29-5.236-1.276-5.236-5.68'
+        ' 0-1.255.448-2.28 1.184-3.084-.119-.291-.513-1.46.112-3.044 0 0 .966-.309 3.164 1.178A11.01 11.01 0 0 1 12 6.844'
+        'c.978.004 1.963.132 2.882.388 2.196-1.487 3.16-1.178 3.16-1.178.627 1.584.233 2.753.114 3.044.738.804 1.182 1.829 1.182 3.084'
+        ' 0 4.415-2.687 5.387-5.247 5.672.413.356.78 1.057.78 2.13 0 1.538-.014 2.779-.014 3.157 0 .308.207.667.79.554'
+        'C20.213 21.391 23.5 17.082 23.5 12 23.5 5.648 18.352.5 12 .5z"/>'
+        "</svg>"
+    ),
+    "microsoft": (
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">'
+        '<rect x="2" y="2" width="9.5" height="9.5" fill="#F25022"/>'
+        '<rect x="12.5" y="2" width="9.5" height="9.5" fill="#7FBA00"/>'
+        '<rect x="2" y="12.5" width="9.5" height="9.5" fill="#00A4EF"/>'
+        '<rect x="12.5" y="12.5" width="9.5" height="9.5" fill="#FFB900"/>'
+        "</svg>"
+    ),
+    "apple": (
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">'
+        '<path fill="#111827" d="M16.365 1.43c0 1.14-.46 2.2-1.2 2.97-.77.81-2.04 1.43-3.17 1.34-.13-1.1.4-2.25 1.13-3'
+        '.78-.8 2.1-1.4 3.24-1.31zm3.43 16.21c-.55 1.26-.82 1.82-1.53 2.93-.99 1.54-2.38 3.46-4.1 3.48-1.53.02-1.93-.99-4.01-.98'
+        '-2.08.01-2.52 1-4.05.98-1.72-.02-3.04-1.75-4.03-3.29-2.76-4.29-3.05-9.33-1.35-12.01 1.21-1.9 3.12-3.01 4.91-3.01'
+        ' 1.82 0 2.97 1 4.48 1 1.47 0 2.36-1 4.47-1 1.6 0 3.3.87 4.51 2.38-3.96 2.17-3.32 7.83.7 9.52z"/>'
+        "</svg>"
+    ),
+    "oidc": (
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#374151" stroke-width="2" '
+        'stroke-linecap="round" stroke-linejoin="round">'
+        '<rect x="3" y="11" width="18" height="11" rx="2" ry="2"/>'
+        '<path d="M7 11V7a5 5 0 0 1 10 0v4"/>'
+        "</svg>"
+    ),
+}
+
+_DEFAULT_OAUTH_BUTTON_STYLE = (
+    "background-color:#F3F4F6 !important;color:#111827 !important;border:1px solid #D1D5DB;"
+)
+
+_OAUTH_BUTTON_STYLES: dict[str, str] = {
+    "google": _DEFAULT_OAUTH_BUTTON_STYLE,
+    "naver": _DEFAULT_OAUTH_BUTTON_STYLE,
+    "kakao": _DEFAULT_OAUTH_BUTTON_STYLE,
+    "github": _DEFAULT_OAUTH_BUTTON_STYLE,
+    "microsoft": _DEFAULT_OAUTH_BUTTON_STYLE,
+    "apple": _DEFAULT_OAUTH_BUTTON_STYLE,
+    "oidc": _DEFAULT_OAUTH_BUTTON_STYLE,
+}
+
+
+def _svg_data_uri(svg: str) -> str:
+    encoded = base64.b64encode(svg.encode("utf-8")).decode("ascii")
+    return f"data:image/svg+xml;base64,{encoded}"
+
+
+def _resolve_oauth_visuals(provider: Any) -> tuple[str, str]:
+    key = str(getattr(provider, "name", "") or "").strip().lower()
+    adapter_key = ""
+    cfg = getattr(provider, "config", None)
+    if isinstance(cfg, dict):
+        adapter_key = str(cfg.get("adapter") or "").strip().lower()
+
+    lookup = key if key in _OAUTH_SVG_ICONS else (adapter_key if adapter_key in _OAUTH_SVG_ICONS else "oidc")
+    return _svg_data_uri(_OAUTH_SVG_ICONS[lookup]), _OAUTH_BUTTON_STYLES[lookup]
+
+
+def render_oauth_buttons(
+    oauth_providers: Sequence[Any],
+    *,
+    next_url: str = "/",
+    request: Request | None = None,
+    margin_bottom_class: str = "mb-4",
+) -> None:
+    """Render an 'or' divider and OAuth provider buttons with offline-safe inline SVG logos."""
+    if not oauth_providers:
+        return
+
+    with ui.row().classes(f"w-full items-center gap-3 {margin_bottom_class}"):
+        ui.separator().classes("flex-1")
+        ui.label(t("oauth.divider_or", request=request)).classes("text-xs text-slate-400")
+        ui.separator().classes("flex-1")
+
+    with ui.column().classes(f"w-full gap-2 {margin_bottom_class}"):
+        for provider in oauth_providers:
+            login_url = get_oauth_login_path(provider.name, next_url=next_url)
+            icon_uri, btn_style = _resolve_oauth_visuals(provider)
+            label_text = t("oauth.continue_with", request=request, provider=provider.display_name)
+            with ui.button(
+                on_click=lambda target=login_url: ui.navigate.to(target),
+            ).props("unelevated no-caps color=grey-2 text-color=dark").classes(
+                "w-full py-2 font-medium strelka-oauth-btn"
+            ).style(btn_style):
+                with ui.row().classes("items-center justify-center gap-2.5 no-wrap w-full"):
+                    ui.element("img").props(
+                        f'src="{icon_uri}" alt="" width="18" height="18"'
+                    ).classes("shrink-0 block").style("width:18px;height:18px;")
+                    ui.label(label_text).classes("text-sm leading-none text-slate-900")
+

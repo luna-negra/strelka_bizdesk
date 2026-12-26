@@ -226,15 +226,36 @@ async def resend_verification_email(payload: ResendVerificationRequest) -> Verif
     rows = await storage_db.select(select(Users).where(Users.email == normalized_email))
     user = rows[0] if rows else None
 
-    if user is not None and not getattr(user, "is_deleted", False) and not getattr(user, "is_active", False):
+    if user is None or getattr(user, "is_deleted", False):
+        raise NotFoundError(
+            "User account not found.",
+            code="USER_NOT_FOUND",
+        )
+
+    if getattr(user, "is_active", False):
+        raise BadRequestError(
+            "This account is already active.",
+            code="ACCOUNT_ALREADY_ACTIVE",
+        )
+
+    try:
         await verification_service.issue_and_send(
             email=user.email,
             recipient_name=getattr(user, "nickname", None),
         )
+    except ServiceError:
+        raise
+    except Exception as e:
+        if AUTH_LOGGER:
+            AUTH_LOGGER.error(f"failed to resend verification email to '{user.email}': {e}")
+        raise ServiceUnavailableError(
+            "Failed to send verification email. Please try again shortly.",
+            code="MAIL_SEND_FAILED",
+        ) from e
 
     return VerificationActionResponse(
         verified=False,
-        message="If the account exists and is pending verification, a verification code has been sent.",
+        message="Verification code has been sent to your email.",
     )
 
 
@@ -361,30 +382,41 @@ async def request_password_reset(
     rows = await storage_db.select(select(Users).where(Users.email == normalized_email))
     user = rows[0] if rows else None
 
-    is_eligible = False
-    if user is not None and not getattr(user, "is_deleted", False):
-        is_active = bool(getattr(user, "is_active", False))
-        is_locked = getattr(user, "failed_access", 0) >= getattr(user, "max_fail", 5)
-        is_eligible = is_active or is_locked
+    if user is None or getattr(user, "is_deleted", False):
+        raise NotFoundError(
+            "User account not found.",
+            code="USER_NOT_FOUND",
+        )
 
-    if is_eligible:
-        try:
-            await password_reset_service.issue_and_send(
-                user_id=str(user.id),
-                email=user.email,
-                base_url=base_url,
-                recipient_name=getattr(user, "nickname", None),
-                raise_on_cooldown=False,
-            )
-        except ServiceUnavailableError:
-            raise
-        except Exception as e:
-            if AUTH_LOGGER:
-                AUTH_LOGGER.error(f"failed to send password reset email to '{user.email}': {e}")
+    is_active = bool(getattr(user, "is_active", False))
+    is_locked = getattr(user, "failed_access", 0) >= getattr(user, "max_fail", 5)
+    if not is_active and not is_locked:
+        raise ForbiddenError(
+            "Account is inactive and cannot reset password.",
+            code="ACCOUNT_INACTIVE",
+        )
+
+    try:
+        await password_reset_service.issue_and_send(
+            user_id=str(user.id),
+            email=user.email,
+            base_url=base_url,
+            recipient_name=getattr(user, "nickname", None),
+            raise_on_cooldown=True,
+        )
+    except ServiceError:
+        raise
+    except Exception as e:
+        if AUTH_LOGGER:
+            AUTH_LOGGER.error(f"failed to send password reset email to '{user.email}': {e}")
+        raise ServiceUnavailableError(
+            "Failed to send password reset email. Please try again shortly.",
+            code="MAIL_SEND_FAILED",
+        ) from e
 
     return ActionStatusResponse(
         success=True,
-        message="If the account is eligible, a password reset link and token have been sent to your email.",
+        message="Password reset link has been sent to your email.",
     )
 
 
@@ -533,8 +565,10 @@ async def request_account_recovery(
     except Exception as e:
         if AUTH_LOGGER:
             AUTH_LOGGER.error(f"failed to send account recovery email to '{user.email}': {e}")
-        if reveal_status:
-            raise
+        raise ServiceUnavailableError(
+            "Failed to send account recovery email. Please try again shortly.",
+            code="MAIL_SEND_FAILED",
+        ) from e
 
     return ActionStatusResponse(
         success=True,

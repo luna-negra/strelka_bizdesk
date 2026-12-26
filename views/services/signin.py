@@ -1,4 +1,5 @@
 # import modules
+import re
 from urllib.parse import quote
 from fastapi import Request
 from pydantic import ValidationError
@@ -6,7 +7,9 @@ from strelka.authentications import (
     TwoFactorChallengeResponse,
     TwoFactorResetRequest,
     TwoFactorVerifyRequest,
+    get_enabled_oauth_providers,
     is_email_verification_required,
+    is_oauth_enabled,
     is_two_factor_enabled,
 )
 from strelka.exceptions import ServiceError, ServiceUnavailableError
@@ -23,6 +26,7 @@ from . import (
     loading_scope,
     notify_error,
     notify_info,
+    render_oauth_buttons,
     sanitize_next_url,
     service_layout,
     service_page,
@@ -31,21 +35,38 @@ from . import (
 )
 
 AUTH_LOGGER = Logger.loggers.get("auth")
+_ERROR_CODE_RE = re.compile(r"^[A-Z0-9_]+$")
 
 
 @service_page("/signin", guest_only=True)
-def signin_page(request: Request, next: str = "/"):
+def signin_page(
+    request: Request,
+    next: str = "/",
+    oauth_error: str = "",
+    oauth_2fa: str = "",
+):
     safe_next = sanitize_next_url(next, default="/")
     verify_enabled = is_email_verification_required()
     two_factor_app_enabled = is_two_factor_enabled()
+    oauth_providers = get_enabled_oauth_providers() if is_oauth_enabled() else []
+    cleaned_oauth_error = oauth_error.strip().upper() if oauth_error else ""
+    initial_oauth_error = (
+        t(
+            f"errors.{cleaned_oauth_error}",
+            request=request,
+            default=t("auth.signin_fallback_error", request=request),
+        )
+        if cleaned_oauth_error and _ERROR_CODE_RE.match(cleaned_oauth_error)
+        else ""
+    )
 
     with service_layout(title=t("common.brand", request=request), request=request, show_footer=False) as layout:
         layout.container.classes("items-center justify-center min-h-[75vh]")
 
         with ui.card().classes("w-full max-w-md p-8 shadow-sm border border-slate-200 bg-white") as card:
-            challenge_state = {"token": "", "email": ""}
+            challenge_state = {"token": oauth_2fa.strip(), "email": ""}
 
-            def render_signin_form() -> None:
+            def render_signin_form(initial_error: str = "") -> None:
                 card.clear()
                 with card:
                     ui.label(t("auth.signin_title", request=request)).classes("text-2xl font-bold text-slate-900 mb-1")
@@ -61,8 +82,8 @@ def signin_page(request: Request, next: str = "/"):
                         password_toggle_button=True,
                     ).props("outlined").classes("w-full mb-2")
 
-                    error_label = ui.label("").classes("text-sm text-red-600 mb-3")
-                    error_label.visible = False
+                    error_label = ui.label(initial_error).classes("text-sm text-red-600 mb-3")
+                    error_label.visible = bool(initial_error)
 
                     def _build_verify_url() -> str:
                         entered_email = (email_input.value or "").strip()
@@ -129,6 +150,13 @@ def signin_page(request: Request, next: str = "/"):
                     signin_btn = ui.button(t("auth.signin_submit", request=request), on_click=handle_signin).props(
                         "color=primary no-caps"
                     ).classes("w-full py-2 mb-4")
+
+                    render_oauth_buttons(
+                        oauth_providers,
+                        next_url=safe_next,
+                        request=request,
+                        margin_bottom_class="mb-4",
+                    )
 
                     with ui.row().classes("w-full justify-between text-xs text-slate-500 flex-wrap gap-2"):
                         ui.link(t("nav.signup", request=request), "/signup").classes("text-blue-600 no-underline")
@@ -220,7 +248,7 @@ def signin_page(request: Request, next: str = "/"):
                             notify_error(msg, request=request)
                             return
 
-                        notify_info(t("auth.two_factor_reset_sent", request=request))
+                        notify_info(t("auth.mail_sent", request=request))
 
                     code_input.on("keydown.enter", handle_verify_totp)
                     verify_btn = ui.button(
@@ -231,11 +259,14 @@ def signin_page(request: Request, next: str = "/"):
                     with ui.row().classes("w-full justify-between items-center text-xs text-slate-500 mt-1"):
                         ui.button(
                             t("auth.back_to_signin", request=request),
-                            on_click=render_signin_form,
+                            on_click=lambda: render_signin_form(),
                         ).props("flat dense no-caps color=grey-7")
                         reset_btn = ui.button(
                             t("auth.two_factor_lost_device_btn", request=request),
                             on_click=handle_request_reset,
                         ).props("flat dense no-caps color=primary")
 
-            render_signin_form()
+            if challenge_state["token"]:
+                render_totp_form()
+            else:
+                render_signin_form(initial_error=initial_oauth_error)

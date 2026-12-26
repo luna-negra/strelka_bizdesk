@@ -131,7 +131,9 @@ async def admin_users_page(request: Request, status: str = "all"):
         two_factor_on_label = t("admin_users.two_factor_on", request=request)
         two_factor_off_label = t("admin_users.two_factor_off", request=request)
 
-        with ui.card().classes("w-full p-4 bg-white border border-slate-200 shadow-sm"):
+        with ui.card().classes("w-full p-4 bg-white border border-slate-200 shadow-sm").props(
+            "id=admin-users-list"
+        ):
             with ui.row().classes("w-full items-center justify-between gap-3 flex-wrap mb-2"):
                 total_label = ui.label("").classes("text-xs text-slate-500")
                 with ui.row().classes("items-center gap-2 flex-wrap"):

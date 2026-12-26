@@ -23,7 +23,9 @@ SECRET_KEY: str = os.getenv("SECRET_KEY", "")
 
 # [ APPLICATION ]
 # Application display name shown in service header, browser tab, API docs, and "{APP_NAME} Admin" sidebar.
-APP_NAME: str = "BizDesk"
+APP_NAME: str = "bizdesk"
+# Lowercase namespace key used as default prefix for AUTH Redis keys, session cookie/id, and ACCESS_CONTROL keys.
+APP_KEY: str = "bizdesk"
 
 # [ API ]
 # Settings for REST API versioning and URL prefix.
@@ -39,6 +41,11 @@ API: dict = {
 NICEGUI: dict = {
     "enabled": True,
     # "title": None,  # Optional browser tab title override (defaults to APP_NAME)
+    # "dark_mode": {
+    #     "enabled": True,          # Show light/dark toggle button in shared layouts
+    #     "default": "light",       # "light" | "dark" | "system"
+    #     "cookie_name": "strelka_theme",
+    # },
 }
 
 # [ DATABASES ]
@@ -75,41 +82,45 @@ NICEGUI: dict = {
 # - mode / sentinels / service_name : Redis mode ("standalone" | "sentinel" | "cluster")
 # - connect_retries / connect_retry_delay / required : startup container-boot retry & optional non-fatal DB flag
 DATABASES: dict = {
+    "storage": {
+        "db_type": "sqlite",  # postgresql | mysql | sqlite | mongodb | redis
+        "db_name": os.getenv("DB_STORAGE_DBNAME") or "app.db",
+    },
     # Example PostgreSQL storage:
-     "storage": {
-         "db_type": "postgresql",
-         "host": os.getenv("DB_STORAGE_HOST"),
-         "port": os.getenv("DB_STORAGE_PORT", ""),
-         "username": os.getenv("DB_STORAGE_USERNAME", ""),
-         "password": os.getenv("DB_STORAGE_PASSWORD", ""),
-         "db_name": os.getenv("DB_STORAGE_DBNAME", ""),
-         "pool_pre_ping": True,
-         "pool_recycle": 1800,
-         "connect_retries": 3,
-         "connect_retry_delay": 1.5,
-     },
+    # "storage": {
+    #     "db_type": "postgresql",
+    #     "host": os.getenv("DB_STORAGE_HOST") or "127.0.0.1",
+    #     "port": int(os.getenv("DB_STORAGE_PORT") or "5432"),
+    #     "username": os.getenv("DB_STORAGE_USERNAME") or None,
+    #     "password": os.getenv("DB_STORAGE_PASSWORD") or None,
+    #     "db_name": os.getenv("DB_STORAGE_DBNAME") or "bizdesk",
+    #     "pool_pre_ping": True,
+    #     "pool_recycle": 1800,
+    #     "connect_retries": 3,
+    #     "connect_retry_delay": 1.5,
+    # },
     "cache": {
         "db_type": "redis",  # Required for AUTH tokens, sessions, and OTP/reset codes
-        "host": os.getenv("DB_CACHE_HOST", ""),
-        "port": os.getenv("DB_CACHE_PORT", ""),
-        "username": os.getenv("DB_CACHE_USERNAME", ""),
-        "password": os.getenv("DB_CACHE_PASSWORD", ""),
+        "host": os.getenv("DB_CACHE_HOST") or "127.0.0.1",
+        "port": int(os.getenv("DB_CACHE_PORT") or "6379"),
+        "username": os.getenv("DB_CACHE_USERNAME") or None,
+        "password": os.getenv("DB_CACHE_PASSWORD") or None,
         "mode": "standalone",  # standalone | sentinel | cluster
         "retry_on_timeout": True,
         "connect_retries": 3,
         "connect_retry_delay": 1.5,
     },
-     "audit": {
-         "db_type": "mongodb",
-         "host": os.getenv("DB_AUDIT_HOST", ""),
-         "port": os.getenv("DB_AUDIT_PORT", ""),
-         "username": os.getenv("DB_AUDIT_USERNAME", ""),
-         "password": os.getenv("DB_AUDIT_PASSWORD", ""),
-         "db_name": os.getenv("DB_STORAGE_DBNAME", ""),
-         "auth_source": "admin",
-         "connect_retries": 3,
-         "connect_retry_delay": 1.5,
-    },
+    # "audit": {
+    #     "db_type": "mongodb",
+    #     "host": os.getenv("DB_AUDIT_HOST") or "127.0.0.1",
+    #     "port": int(os.getenv("DB_AUDIT_PORT") or "27017"),
+    #     "username": os.getenv("DB_AUDIT_USERNAME") or None,
+    #     "password": os.getenv("DB_AUDIT_PASSWORD") or None,
+    #     "db_name": os.getenv("DB_AUDIT_DBNAME") or "bizdesk_audit",
+    #     "auth_source": os.getenv("DB_AUDIT_AUTH_SOURCE") or "admin",
+    #     "connect_retries": 3,
+    #     "connect_retry_delay": 1.5,
+    # },
 }
 
 # [ AUTH ]
@@ -118,7 +129,8 @@ DATABASES: dict = {
 # - token_prefix / token_ttl: Redis key prefix and expiration (seconds) for API Bearer opaque tokens
 # - session_prefix / session_ttl: Redis key prefix and expiration (seconds) for web/NiceGUI session IDs
 # - session_id_key / session_cookie_name / session_cookie_max_age / session_cookie_same_site / session_cookie_https_only:
-#   SessionMiddleware cookie settings (set session_cookie_https_only=True in production HTTPS)
+#   SessionMiddleware cookie settings (defaults to `{APP_KEY}_session_id` / `{APP_KEY}_session`; set session_cookie_https_only=True in production HTTPS)
+# - All Redis `*_prefix` keys under AUTH (including 2FA and OAuth) default to `{APP_KEY}:auth:...` unless explicitly overridden.
 # - ticket_prefix / ticket_ttl: short-lived single-use sign-in handoff ticket settings
 # - require_email_verification: if True, newly signed-up accounts stay inactive until email code verified
 #   (set False for username/password or email-less projects)
@@ -130,27 +142,24 @@ DATABASES: dict = {
 #   Base URL and path for reset links in emails. Set APP_BASE_URL in production behind reverse proxies/Docker.
 # - account_recovery_prefix / account_recovery_ttl / account_recovery_resend_cooldown / account_recovery_path / account_recovery_url / reveal_account_status_on_recovery:
 #   Redis one-time self-service soft-delete recovery token and link settings.
-APP_KEY: str = "bizdesk"
+# - two_factor_enabled / two_factor_issuer / two_factor_challenge_* / two_factor_setup_* / two_factor_reset_*:
+#   Optional app-wide RFC 6238 TOTP 2FA toggle (default: False) and Redis state/reset settings.
+# - include_token_in_mail: if True, also include the raw one-time token block below reset/recovery/2FA-reset links (default: False).
+# - oauth: optional pluggable OAuth 2.0 social login config (default: enabled=False); configure only desired providers under oauth.providers.
 AUTH: dict = {
     "require_email_verification": True,
+    "two_factor_enabled": False,
     "session_cookie_https_only": False,
     "app_base_url": os.getenv("APP_BASE_URL") or None,
-    "token_prefix": f"{APP_KEY}:auth:token:",
-    "session_prefix": f"{APP_KEY}:auth:session:",
-    "ticket_prefix": f"{APP_KEY}:auth:ticket:",
-    "verification_prefix": f"{APP_KEY}:auth:verify:",
-    "password_reset_prefix": f"{APP_KEY}:auth:reset:",
-    "account_recovery_prefix": f"{APP_KEY}:auth:recover:",
-    "two_factor_enabled": True,
+    # "two_factor_issuer": None,
     # "cache_alias": "cache",
     # "token_ttl": 3600,
     # "session_ttl": 86400,
-    # "session_cookie_name": "strelka_session",
+    # "session_cookie_name": "bizdesk_session",
     # "session_cookie_same_site": "lax",
     # "reveal_account_status_on_recovery": True,
-}
-ACCESS_CONTROL: dict = {
-    "key_prefix": f"{APP_KEY}:sec:",
+    # "include_token_in_mail": False,
+    # "oauth": {"enabled": False, "providers": {}},
 }
 
 # [ PASSWORD_POLICIES ]
@@ -174,12 +183,12 @@ ACCESS_CONTROL: dict = {
 # - timeout: SMTP operation timeout in seconds
 MAIL: dict = {
     "backend": "console",  # switch to "smtp" in production
-    "host": os.getenv("MAIL_HOST", "localhost"),
-    "port": int(os.getenv("MAIL_PORT", "587")),
-    "username": os.getenv("MAIL_USERNAME"),
-    "password": os.getenv("MAIL_PASSWORD"),
-    "from_email": os.getenv("MAIL_FROM_EMAIL", "noreply@strelka.local"),
-    "from_name": os.getenv("MAIL_FROM_NAME", APP_NAME),
+    "host": os.getenv("MAIL_HOST") or "localhost",
+    "port": int(os.getenv("MAIL_PORT") or "587"),
+    "username": os.getenv("MAIL_USERNAME") or None,
+    "password": os.getenv("MAIL_PASSWORD") or None,
+    "from_email": os.getenv("MAIL_FROM_EMAIL") or "noreply@strelka.local",
+    "from_name": os.getenv("MAIL_FROM_NAME") or APP_NAME,
     # "use_tls": False,
     # "start_tls": True,
     # "timeout": 10,
@@ -402,7 +411,7 @@ LOGGERS: dict = {
 # ACCESS_CONTROL: dict = {
 #     "enabled": True,
 #     "cache_alias": "cache",
-#     "key_prefix": "strelka:sec:",
+#     "key_prefix": f"{APP_KEY}:sec:",  # auto-derived from APP_KEY by default
 #     "auto_block_enabled": True,
 #     "window_seconds": 60,
 #     "error_threshold": 20,
@@ -478,5 +487,47 @@ LOGGERS: dict = {
 #             "notify_recovery": True,
 #             "exclude_aliases": [],
 #         },
+#     },
+# }
+
+# [ EXTERNAL_TABLES ]
+# Settings for external spreadsheet/database tables (`strelka.external_tables`) such as Google Sheets & Notion.
+# Ideal for low-sensitivity operational records (inquiries, feedback, surveys, waitlists, report snapshots).
+# - enabled: "auto" (active when at least one target is defined), True, or False
+# - cache_prefix: defaults to f"{APP_KEY}:ext_table:" (O(1) Redis version-key cache invalidation)
+# - Google Sheets (service_account): share the target spreadsheet with the SA `client_email` as an Editor.
+#   `value_input_option` defaults to "RAW" to prevent Formula Injection. `filters` run in memory.
+# - Notion: `database_id` accepts a raw UUID/32-hex ID or full URL. `body_field` is split into 1,800-char
+#   page body (`children`) paragraph blocks; `list_table_rows()` defaults to `include_body=False` to avoid N+1 calls.
+# - Per-target Slack notification is decoupled and OFF by default; call `send_table_notification()` explicitly.
+# EXTERNAL_TABLES: dict = {
+#     "enabled": "auto",
+#     "timeout_seconds": 15.0,
+#     "cache_alias": "cache",
+#     # "cache_prefix": f"{APP_KEY}:ext_table:",
+#     "targets": {
+#         # "inquiries": {
+#         #     "provider": "notion",
+#         #     "api_key": os.getenv("NOTION_API_KEY"),
+#         #     "database_id": os.getenv("NOTION_INQUIRIES_DB_ID"),
+#         #     "body_field": "message",
+#         #     "cache_ttl_seconds": 0,
+#         #     "notify": {"enabled": True, "channel": "business"},
+#         # },
+#         # "surveys": {
+#         #     "provider": "google_sheets",
+#         #     "auth_mode": "service_account",  # "service_account" | "oauth"
+#         #     "service_account_file": os.getenv("GSHEETS_SERVICE_ACCOUNT_FILE"),
+#         #     "service_account_json": os.getenv("GSHEETS_SERVICE_ACCOUNT_JSON"),
+#         #     "spreadsheet_id": os.getenv("GSHEETS_SURVEYS_SPREADSHEET_ID"),
+#         #     "sheet_name": "Sheet1",
+#         #     "id_column": "id",
+#         #     "body_field": "message",
+#         #     "auto_create_header": True,
+#         #     "unknown_fields": "ignore",
+#         #     "value_input_option": "RAW",
+#         #     "cache_ttl_seconds": 0,
+#         #     "notify": {"enabled": False},
+#         # },
 #     },
 # }

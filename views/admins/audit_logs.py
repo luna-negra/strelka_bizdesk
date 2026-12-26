@@ -23,10 +23,12 @@ from . import (
     admin_page,
     build_table_columns,
     get_request_user,
+    loading_scope,
     notify_error,
     notify_success,
     notify_warning,
     render_kpi_cards,
+    render_kpi_skeleton,
     t,
     ui,
 )
@@ -121,6 +123,7 @@ async def admin_audit_logs_page(
 
         # Extensible KPI Cards (driven by AUDIT_KPI_DEFINITIONS)
         kpi_row = ui.row().classes("w-full gap-4 flex-wrap")
+        render_kpi_skeleton(max(1, len(AUDIT_KPI_DEFINITIONS)), container=kpi_row)
 
         # Search & Filter Bar
         with ui.card().classes("w-full p-4 bg-white border border-slate-200 shadow-sm"):
@@ -220,7 +223,9 @@ async def admin_audit_logs_page(
             request=request,
         )
 
-        with ui.card().classes("w-full p-4 bg-white border border-slate-200 shadow-sm"):
+        with ui.card().classes("w-full p-4 bg-white border border-slate-200 shadow-sm").props(
+            "id=admin-audit-logs-list"
+        ):
             total_label = ui.label("").classes("text-xs text-slate-500 mb-2")
             table = ui.table(
                 columns=columns,
@@ -472,18 +477,19 @@ async def admin_audit_logs_page(
         async def load_logs() -> None:
             refresh_fallback_banner()
             try:
-                res = await list_audit_logs(
-                    search=state["search"] or None,
-                    method=state["method"] or None,
-                    status_group=state["status_group"] or None,
-                    status_codes=state["status_codes"] or None,
-                    window_hours=state["window_hours"],
-                    min_exec_time=state["min_exec_time"],
-                    limit=state["limit"],
-                    offset=state["offset"],
-                    include_kpis=True,
-                    kpi_definitions=AUDIT_KPI_DEFINITIONS,
-                )
+                with loading_scope(table, search_btn):
+                    res = await list_audit_logs(
+                        search=state["search"] or None,
+                        method=state["method"] or None,
+                        status_group=state["status_group"] or None,
+                        status_codes=state["status_codes"] or None,
+                        window_hours=state["window_hours"],
+                        min_exec_time=state["min_exec_time"],
+                        limit=state["limit"],
+                        offset=state["offset"],
+                        include_kpis=True,
+                        kpi_definitions=AUDIT_KPI_DEFINITIONS,
+                    )
             except ServiceError as exc:
                 refresh_fallback_banner()
                 if exc.code in ("AUDIT_DB_NOT_CONFIGURED", "DATABASE_TIMEOUT", "DATABASE_UNAVAILABLE"):
@@ -499,10 +505,12 @@ async def admin_audit_logs_page(
                     if exc.code in ("DATABASE_TIMEOUT", "DATABASE_UNAVAILABLE"):
                         notify_error(exc, request=request)
                     return
+                kpi_row.clear()
                 notify_error(exc, request=request)
                 return
             except Exception as exc:
                 refresh_fallback_banner()
+                kpi_row.clear()
                 unavailable_desc.text = extract_error_message(exc, request=request)
                 unavailable_card.visible = True
                 notify_error(exc, request=request)
@@ -594,7 +602,8 @@ async def admin_audit_logs_page(
         async def handle_reconnect():
             reconnect_btn.disable()
             try:
-                await reconnect_audit_db()
+                with loading_scope(reconnect_btn):
+                    await reconnect_audit_db()
             except ServiceError as exc:
                 notify_error(exc, request=request)
                 return
@@ -610,7 +619,8 @@ async def admin_audit_logs_page(
         async def handle_migrate():
             migrate_btn.disable()
             try:
-                result = await reconnect_and_migrate_audit_logs()
+                with loading_scope(migrate_btn):
+                    result = await reconnect_and_migrate_audit_logs()
             except ServiceError as exc:
                 notify_error(exc, request=request)
                 refresh_fallback_banner()

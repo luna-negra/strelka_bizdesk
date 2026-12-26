@@ -181,7 +181,7 @@ service_app.add_middleware(middleware_class=AuthenticationMiddleware, backend=St
 service_app.add_middleware(
     middleware_class=SessionMiddleware,
     secret_key=SECRET_KEY,
-    session_cookie=auth_cfg.get("session_cookie_name", "strelka_session"),
+    session_cookie=auth_cfg.get("session_cookie_name", f"{settings.get_app_key()}_session"),
     max_age=auth_cfg.get("session_cookie_max_age", auth_cfg.get("session_ttl", 86400)),
     same_site=auth_cfg.get("session_cookie_same_site", "lax"),
     https_only=auth_cfg.get("session_cookie_https_only", False),

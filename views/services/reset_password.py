@@ -13,6 +13,7 @@ from services.users import (
     request_password_reset,
 )
 from . import (
+    loading_scope,
     notify_error,
     notify_info,
     notify_success,
@@ -23,6 +24,18 @@ from . import (
 )
 
 AUTH_LOGGER = Logger.loggers.get("auth")
+
+
+def _localize_reset_error(exc: ServiceError | ValidationError | Exception, request: Request) -> str:
+    if isinstance(exc, ServiceError):
+        code_map = {
+            "USER_NOT_FOUND": "auth.reset_err_not_found",
+            "ACCOUNT_INACTIVE": "auth.reset_err_inactive",
+        }
+        key = code_map.get(getattr(exc, "code", "") or "")
+        if key:
+            return t(key, request=request, default=exc.message)
+    return extract_error_message(exc, request=request)
 
 
 @service_page("/reset-password")
@@ -51,9 +64,10 @@ def reset_password_page(request: Request, token: str = "", email: str = ""):
                         error_label.visible = False
                         try:
                             payload = PasswordResetRequest(email=(email_input.value or "").strip())
-                            await request_password_reset(payload, base_url=str(request.base_url))
+                            with loading_scope(request_btn):
+                                await request_password_reset(payload, base_url=str(request.base_url))
                         except (ValidationError, ServiceError) as exc:
-                            msg = extract_error_message(exc, request=request)
+                            msg = _localize_reset_error(exc, request)
                             error_label.text = msg
                             error_label.visible = True
                             if isinstance(exc, ServiceUnavailableError):
@@ -72,10 +86,10 @@ def reset_password_page(request: Request, token: str = "", email: str = ""):
                             notify_error(msg, request=request)
                             return
 
-                        notify_info(t("auth.reset_requested", request=request))
+                        notify_info(t("auth.mail_sent", request=request))
 
                     email_input.on("keydown.enter", handle_request)
-                    ui.button(t("auth.reset_request_btn", request=request), on_click=handle_request).props(
+                    request_btn = ui.button(t("auth.reset_request_btn", request=request), on_click=handle_request).props(
                         "color=primary no-caps"
                     ).classes("w-full py-2 mb-3")
                     with ui.row().classes("w-full justify-start text-xs text-slate-500"):

@@ -336,12 +336,15 @@ async def admin_dashboard_page(request: Request):
                     c4xx=f"{sec.client_error_count:,}",
                     c5xx=f"{sec.server_error_count:,}",
                 )
-                anomaly_href = f"/admins/audit-logs?status_group=errors&hours={state['anomaly_window_hours']}"
+                anomaly_href = (
+                    f"/admins/audit-logs?status_group=errors&hours={state['anomaly_window_hours']}"
+                    "#admin-audit-logs-list"
+                )
             else:
                 anomaly_value = "-"
                 anomaly_color = "text-slate-400"
                 anomaly_sub = t("dashboard.audit_not_connected", request=request)
-                anomaly_href = "/admins/audit-logs"
+                anomaly_href = "/admins/audit-logs#admin-audit-logs-list"
 
             ac_connected = bool(getattr(sec, "access_control_connected", False))
             auto_blocked_ips = int(getattr(sec, "auto_blocked_ips_in_window", 0) or 0)
@@ -441,7 +444,10 @@ async def admin_dashboard_page(request: Request):
                             ui.label(auto_block_value).classes(f"text-2xl font-bold leading-tight {auto_block_color}")
                         with ui.column().classes("w-full gap-0.5 mt-2"):
                             ui.label(auto_block_sub).classes("text-[11px] text-slate-400 leading-snug")
-                        auto_block_card.on("click", lambda: ui.navigate.to("/admins/access-control"))
+                        auto_block_card.on(
+                            "click",
+                            lambda: ui.navigate.to("/admins/access-control?source=auto#access-control-blocked-list"),
+                        )
 
                     # 3) Watched Suspicious IPs Card (aligned header height h-7)
                     with ui.card().classes(card_cls) as suspicious_card:
@@ -453,7 +459,10 @@ async def admin_dashboard_page(request: Request):
                             ui.label(suspicious_value).classes(f"text-2xl font-bold leading-tight {suspicious_color}")
                         with ui.column().classes("w-full gap-0.5 mt-2"):
                             ui.label(suspicious_sub).classes("text-[11px] text-slate-400 leading-snug")
-                        suspicious_card.on("click", lambda: ui.navigate.to("/admins/access-control"))
+                        suspicious_card.on(
+                            "click",
+                            lambda: ui.navigate.to("/admins/access-control#access-control-suspicious-ips"),
+                        )
 
                 # Row 2-B: Account Status KPI Cards (3 equal columns)
                 acct_grid = ui.element("div").classes("w-full grid grid-cols-1 md:grid-cols-3 gap-4 items-stretch")
@@ -466,7 +475,7 @@ async def admin_dashboard_page(request: Request):
                             value=f"{sec.locked_users:,}",
                             color="text-rose-600" if sec.locked_users > 0 else "text-slate-900",
                             subtitle=t("dashboard.locked_users_desc", request=request),
-                            href="/admins/users?status=inactive",
+                            href="/admins/users?status=inactive#admin-users-list",
                         ),
                         KpiCardItem(
                             key="inactive_users",
@@ -475,7 +484,7 @@ async def admin_dashboard_page(request: Request):
                             value=f"{sec.inactive_users:,}",
                             color="text-amber-600" if sec.inactive_users > 0 else "text-slate-900",
                             subtitle=t("dashboard.inactive_users_desc", request=request),
-                            href="/admins/users?status=inactive",
+                            href="/admins/users?status=inactive#admin-users-list",
                         ),
                         KpiCardItem(
                             key="deleted_users",
@@ -484,7 +493,7 @@ async def admin_dashboard_page(request: Request):
                             value=f"{sec.deleted_users:,}",
                             color="text-rose-600" if sec.deleted_users > 0 else "text-slate-900",
                             subtitle=t("dashboard.deleted_users_desc", request=request),
-                            href="/admins/users?status=deleted",
+                            href="/admins/users?status=deleted#admin-users-list",
                         ),
                     ],
                     request=request,

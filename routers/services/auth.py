@@ -1,13 +1,21 @@
 # import modules
-from fastapi import Depends, Request
+from urllib.parse import quote
+from fastapi import Depends, Request, status
+from fastapi.responses import RedirectResponse
 from strelka.authentications import (
     AuthUserResponse,
     get_current_user,
+    get_oauth_settings,
     require_authenticated,
 )
+from strelka.exceptions import ServiceError
 from strelka.middlewares.authentication import StrelkaAuthUsers
+from strelka.views import sanitize_next_url
 from schemas.auth import (
     ActionStatusResponse,
+    OAuthLinkResponse,
+    OAuthProviderInfo,
+    OAuthSignupCompleteRequest,
     SessionSigninResponse,
     SigninRequestWithEmail,
     TokenResponse,
@@ -26,6 +34,14 @@ from services.auth import (
     signout_credentials,
     verify_two_factor_for_session,
     verify_two_factor_for_token,
+)
+from services.oauth import (
+    build_oauth_login_url,
+    complete_oauth_signup_for_session,
+    handle_oauth_callback,
+    list_my_oauth_links,
+    list_oauth_providers,
+    unlink_my_oauth,
 )
 from . import APIRouter
 
@@ -107,3 +123,115 @@ async def me(user: StrelkaAuthUsers = Depends(require_authenticated)):
         role=user.role,
         permissions=user.permissions,
     )
+
+
+def _oauth_error_redirect(code: str) -> RedirectResponse:
+    return RedirectResponse(
+        url=f"/signin?oauth_error={quote(str(code or 'OAUTH_STATE_INVALID'), safe='')}",
+        status_code=status.HTTP_303_SEE_OTHER,
+    )
+
+
+async def _dispatch_oauth_callback(
+    request: Request,
+    provider: str,
+    *,
+    code: str,
+    state: str,
+    error: str | None = None,
+) -> RedirectResponse:
+    if "session" not in request.scope:
+        raise RuntimeError("SessionMiddleware must be installed before handling OAuth callbacks.")
+
+    try:
+        result = await handle_oauth_callback(
+            provider,
+            code=code,
+            state=state,
+            request=request,
+            error=error,
+        )
+    except ServiceError as exc:
+        return _oauth_error_redirect(getattr(exc, "code", None) or "OAUTH_STATE_INVALID")
+
+    outcome = result["status"]
+    safe_next = sanitize_next_url(result.get("next_url"), default="/")
+    if outcome == "authenticated":
+        request.session[auth_service.session_id_key] = result["session_id"]
+        return RedirectResponse(url=safe_next, status_code=status.HTTP_303_SEE_OTHER)
+    if outcome == "linked":
+        return RedirectResponse(url=safe_next, status_code=status.HTTP_303_SEE_OTHER)
+    if outcome == "two_factor":
+        challenge = result["challenge"]
+        target = f"/signin?oauth_2fa={quote(challenge.challenge_token, safe='')}&next={quote(safe_next, safe='/')}"
+        return RedirectResponse(url=target, status_code=status.HTTP_303_SEE_OTHER)
+
+    oauth_cfg = get_oauth_settings()
+    complete_path = str(oauth_cfg.get("signup_complete_path") or "/oauth/complete")
+    token = quote(str(result["signup_token"]), safe="")
+    target = f"{complete_path}?token={token}&next={quote(safe_next, safe='/')}"
+    return RedirectResponse(url=target, status_code=status.HTTP_303_SEE_OTHER)
+
+
+@router.get("/oauth/providers", response_model=list[OAuthProviderInfo])
+async def oauth_providers():
+    return list_oauth_providers()
+
+
+@router.get("/oauth/{provider}/login")
+async def oauth_login(request: Request, provider: str, next: str = "/"):
+    try:
+        auth_url = await build_oauth_login_url(provider, request=request, next_url=next)
+    except ServiceError as exc:
+        return _oauth_error_redirect(getattr(exc, "code", None) or "OAUTH_DISABLED")
+    return RedirectResponse(url=auth_url, status_code=status.HTTP_302_FOUND)
+
+
+@router.get("/oauth/{provider}/callback", include_in_schema=False)
+async def oauth_callback_get(
+    request: Request,
+    provider: str,
+    code: str = "",
+    state: str = "",
+    error: str | None = None,
+):
+    return await _dispatch_oauth_callback(
+        request,
+        provider,
+        code=code,
+        state=state,
+        error=error,
+    )
+
+
+@router.post("/oauth/{provider}/callback", include_in_schema=False)
+async def oauth_callback_post(request: Request, provider: str):
+    form = await request.form()
+    return await _dispatch_oauth_callback(
+        request,
+        provider,
+        code=str(form.get("code") or ""),
+        state=str(form.get("state") or ""),
+        error=str(form.get("error")) if form.get("error") is not None else None,
+    )
+
+
+@router.post("/oauth/complete", response_model=SessionSigninResponse)
+async def oauth_complete(request: Request, payload: OAuthSignupCompleteRequest):
+    if "session" not in request.scope:
+        raise RuntimeError("SessionMiddleware must be installed before calling oauth_complete.")
+
+    user_info, session_id, _ = await complete_oauth_signup_for_session(payload)
+    request.session[auth_service.session_id_key] = session_id
+    return SessionSigninResponse(authenticated=True, user=user_info)
+
+
+@router.get("/oauth/links", response_model=list[OAuthLinkResponse])
+async def oauth_links(user: StrelkaAuthUsers = Depends(require_authenticated)):
+    return await list_my_oauth_links(user.id)
+
+
+@router.delete("/oauth/links/{provider}")
+async def oauth_unlink(provider: str, user: StrelkaAuthUsers = Depends(require_authenticated)):
+    unlinked = await unlink_my_oauth(user.id, provider)
+    return {"unlinked": unlinked, "provider": provider.strip().lower()}
