@@ -20,6 +20,7 @@ from strelka.authentications import (
 from strelka.exceptions import ForbiddenError
 from strelka.middlewares.authentication import StrelkaAuthUsers
 from schemas.users import (
+    EmailVerificationCodeConfirmRequest,
     UserProfileResponse,
     UserProfileUpdateRequest,
     UserWithdrawRequest,
@@ -29,17 +30,16 @@ from services.auth import auth_service
 from services.users import (
     change_password as change_password_service,
     confirm_account_recovery as confirm_account_recovery_service,
+    confirm_my_email_verification as confirm_my_email_verification_service,
     confirm_password_reset as confirm_password_reset_service,
     confirm_two_factor as confirm_two_factor_service,
     disable_two_factor as disable_two_factor_service,
     get_my_profile as get_my_profile_service,
     request_account_recovery as request_account_recovery_service,
     request_password_reset as request_password_reset_service,
-    resend_verification_email as resend_verification_email_service,
+    send_my_email_verification_code as send_my_email_verification_code_service,
     setup_two_factor as setup_two_factor_service,
-    signup_user as signup_user_service,
     update_my_profile as update_my_profile_service,
-    verify_user_email as verify_user_email_service,
     withdraw_account as withdraw_account_service,
 )
 from . import APIRouter
@@ -52,19 +52,28 @@ def _clear_session_cookie(request: Request) -> None:
         request.session.pop(auth_service.session_id_key, None)
 
 
-@router.post("/signup", response_model=SignupResponse, status_code=status.HTTP_201_CREATED)
-async def signup(payload: UsersSchema):
-    return await signup_user_service(payload)
+@router.post("/signup", response_model=SignupResponse, status_code=status.HTTP_201_CREATED, include_in_schema=False)
+async def signup(_payload: UsersSchema):
+    raise ForbiddenError(
+        "Public signup is disabled. Internal accounts must be provisioned by an administrator.",
+        code="SIGNUP_DISABLED",
+    )
 
 
-@router.post("/verify-email", response_model=VerificationActionResponse)
-async def verify_email(payload: EmailVerificationRequest):
-    return await verify_user_email_service(payload)
+@router.post("/verify-email", response_model=VerificationActionResponse, include_in_schema=False)
+async def verify_email(_payload: EmailVerificationRequest):
+    raise ForbiddenError(
+        "Public email verification is disabled. Backup accounts require primary administrator approval.",
+        code="EMAIL_VERIFICATION_DISABLED",
+    )
 
 
-@router.post("/resend-verification", response_model=VerificationActionResponse)
-async def resend_verification(payload: ResendVerificationRequest):
-    return await resend_verification_email_service(payload)
+@router.post("/resend-verification", response_model=VerificationActionResponse, include_in_schema=False)
+async def resend_verification(_payload: ResendVerificationRequest):
+    raise ForbiddenError(
+        "Public email verification is disabled. Backup accounts require primary administrator approval.",
+        code="EMAIL_VERIFICATION_DISABLED",
+    )
 
 
 @router.get("/me", response_model=UserProfileResponse)
@@ -171,3 +180,18 @@ async def disable_two_factor(
 
     _clear_session_cookie(request)
     return response
+
+
+@router.post("/email-verification/send", response_model=ActionStatusResponse)
+async def send_email_verification_code(
+    current_user: StrelkaAuthUsers = Depends(require_authenticated),
+):
+    return await send_my_email_verification_code_service(current_user.id)
+
+
+@router.post("/email-verification/confirm", response_model=UserProfileResponse)
+async def confirm_email_verification_code(
+    payload: EmailVerificationCodeConfirmRequest,
+    current_user: StrelkaAuthUsers = Depends(require_authenticated),
+):
+    return await confirm_my_email_verification_service(current_user.id, payload)

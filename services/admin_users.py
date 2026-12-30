@@ -2,11 +2,13 @@ __all__ = [
     "bulk_action_users",
     "delete_user",
     "disable_user_two_factor",
+    "get_account_policy",
     "get_target_user",
     "get_user_detail",
     "get_user_kpis",
     "list_users",
     "recover_user",
+    "review_backup_account",
     "revoke_user_tokens",
     "to_admin_user_response",
     "update_user_permissions",
@@ -17,11 +19,14 @@ __all__ = [
 from sqlalchemy import func, or_, select, update
 from strelka.exceptions import (
     BadRequestError,
+    ForbiddenError,
     NotFoundError,
 )
 from strelka.loggers import Logger
 from models.users import Users
 from schemas.admin_users import (
+    AdminAccountApprovalRequest,
+    AdminAccountPolicyResponse,
     AdminRevokeTokensResponse,
     AdminUpdatePermissionsRequest,
     AdminUpdateStatusRequest,
@@ -34,6 +39,16 @@ from schemas.admin_users import (
     AdminUserResponse,
 )
 from . import get_storage_db
+from .account_security import (
+    APPROVAL_APPROVED,
+    APPROVAL_PENDING,
+    MAX_ALLOWED_ACCOUNTS,
+    approve_or_reject_backup_account,
+    enforce_primary_admin_or_raise,
+    get_account_policy_summary,
+    is_primary_admin_user,
+    reconcile_admin_accounts,
+)
 from .auth import auth_service, two_factor_reset_service
 from .rbac import role_exists, validate_permission_codes
 
@@ -57,6 +72,11 @@ def to_admin_user_response(user: Users) -> AdminUserResponse:
         failed_access=int(getattr(user, "failed_access", 0)),
         max_fail=int(getattr(user, "max_fail", 5)),
         is_deleted=bool(getattr(user, "is_deleted", False)),
+        is_primary_admin=bool(getattr(user, "is_primary_admin", False)),
+        approval_status=str(getattr(user, "approval_status", APPROVAL_PENDING) or APPROVAL_PENDING),
+        approved_by=getattr(user, "approved_by", None),
+        approved_at=getattr(user, "approved_at", None),
+        approval_note=getattr(user, "approval_note", None),
     )
 
 
@@ -80,6 +100,7 @@ async def list_users(
     limit: int = 20,
     offset: int = 0,
 ) -> AdminUserListResponse:
+    await reconcile_admin_accounts(notify=True)
     storage_db = get_storage_db()
     filters = []
 
@@ -160,6 +181,11 @@ async def update_user_permissions(
                 "Cannot remove admin role from your own active account.",
                 code="SELF_DEMOTION_FORBIDDEN",
             )
+        if is_primary_admin_user(user) and normalized_role != "admin":
+            raise ForbiddenError(
+                "Cannot remove admin role from the primary administrator account.",
+                code="PRIMARY_ADMIN_PROTECTED",
+            )
         if not await role_exists(normalized_role):
             raise BadRequestError(
                 f"Role '{normalized_role}' does not exist.",
@@ -207,11 +233,31 @@ async def update_user_status(
             code="SELF_DEACTIVATION_FORBIDDEN",
         )
 
+    if is_primary_admin_user(user) and not payload.is_active:
+        raise ForbiddenError(
+            "The primary administrator account cannot be deactivated.",
+            code="PRIMARY_ADMIN_PROTECTED",
+        )
+
     if payload.is_active and getattr(user, "is_deleted", False):
         raise BadRequestError(
             "Cannot activate a deleted user. Use /recover instead.",
             code="USER_DELETED",
         )
+
+    if payload.is_active:
+        approval_status = str(getattr(user, "approval_status", APPROVAL_PENDING) or APPROVAL_PENDING)
+        if approval_status != APPROVAL_APPROVED:
+            raise ForbiddenError(
+                "Unapproved backup accounts must be reviewed via the approval dialog with password and 2FA verification.",
+                code="APPROVAL_REQUIRED",
+            )
+        policy = await get_account_policy_summary()
+        if int(policy["approved_count"]) > MAX_ALLOWED_ACCOUNTS:
+            raise ForbiddenError(
+                f"Maximum account limit ({MAX_ALLOWED_ACCOUNTS}) exceeded.",
+                code="ACCOUNT_LIMIT_EXCEEDED",
+            )
 
     update_values: dict = {}
     if payload.is_active:
@@ -263,6 +309,12 @@ async def delete_user(
             code="SELF_DELETION_FORBIDDEN",
         )
 
+    if is_primary_admin_user(user):
+        raise ForbiddenError(
+            "The primary administrator account cannot be deleted.",
+            code="PRIMARY_ADMIN_PROTECTED",
+        )
+
     if getattr(user, "is_deleted", False):
         raise BadRequestError(
             "User account is already deleted.",
@@ -310,6 +362,13 @@ async def recover_user(
         raise BadRequestError(
             "User account is not deleted.",
             code="USER_NOT_DELETED",
+        )
+
+    policy = await get_account_policy_summary()
+    if int(policy["non_deleted_count"]) >= MAX_ALLOWED_ACCOUNTS:
+        raise ForbiddenError(
+            f"Maximum account limit ({MAX_ALLOWED_ACCOUNTS}) reached. Delete an extra account before recovering.",
+            code="ACCOUNT_LIMIT_EXCEEDED",
         )
 
     update_values: dict = {}
@@ -369,6 +428,10 @@ async def disable_user_two_factor(
 ) -> AdminUserResponse:
     storage_db = get_storage_db()
     user = await get_target_user(storage_db, user_id)
+
+    if is_primary_admin_user(user) and str(user.id) != str(admin_id):
+        acting_rows = await storage_db.select(select(Users).where(Users.id == str(admin_id).strip()))
+        enforce_primary_admin_or_raise(acting_rows[0] if acting_rows else None)
 
     if not getattr(user, "two_factor_enabled", False):
         raise BadRequestError(
@@ -431,6 +494,8 @@ async def bulk_action_users(
     async with storage_db.transaction():
         rows = await storage_db.select(select(Users).where(Users.id.in_(user_ids)))
         users_by_id = {str(u.id): u for u in rows}
+        non_deleted_rows = await storage_db.select(select(Users.id).where(Users.is_deleted.is_(False)))
+        running_non_deleted_count = len(non_deleted_rows)
 
         for uid in user_ids:
             user = users_by_id.get(uid)
@@ -439,9 +504,13 @@ async def bulk_action_users(
                 continue
 
             is_deleted = bool(getattr(user, "is_deleted", False))
+            approval_status = str(getattr(user, "approval_status", APPROVAL_PENDING) or APPROVAL_PENDING)
             if action == AdminUserBulkAction.ACTIVATE:
                 if is_deleted:
                     skipped_items.append(AdminUserBulkSkippedItem(user_id=uid, reason="USER_DELETED"))
+                    continue
+                if approval_status != APPROVAL_APPROVED:
+                    skipped_items.append(AdminUserBulkSkippedItem(user_id=uid, reason="APPROVAL_REQUIRED"))
                     continue
                 updated_ids.append(uid)
             elif action == AdminUserBulkAction.DEACTIVATE:
@@ -450,11 +519,21 @@ async def bulk_action_users(
                         AdminUserBulkSkippedItem(user_id=uid, reason="SELF_DEACTIVATION_FORBIDDEN")
                     )
                     continue
+                if is_primary_admin_user(user):
+                    skipped_items.append(
+                        AdminUserBulkSkippedItem(user_id=uid, reason="PRIMARY_ADMIN_PROTECTED")
+                    )
+                    continue
                 updated_ids.append(uid)
             elif action == AdminUserBulkAction.DELETE:
                 if uid == admin_id:
                     skipped_items.append(
                         AdminUserBulkSkippedItem(user_id=uid, reason="SELF_DELETION_FORBIDDEN")
+                    )
+                    continue
+                if is_primary_admin_user(user):
+                    skipped_items.append(
+                        AdminUserBulkSkippedItem(user_id=uid, reason="PRIMARY_ADMIN_PROTECTED")
                     )
                     continue
                 if is_deleted:
@@ -467,6 +546,12 @@ async def bulk_action_users(
                 if not is_deleted:
                     skipped_items.append(AdminUserBulkSkippedItem(user_id=uid, reason="USER_NOT_DELETED"))
                     continue
+                if running_non_deleted_count >= MAX_ALLOWED_ACCOUNTS:
+                    skipped_items.append(
+                        AdminUserBulkSkippedItem(user_id=uid, reason="ACCOUNT_LIMIT_EXCEEDED")
+                    )
+                    continue
+                running_non_deleted_count += 1
                 updated_ids.append(uid)
 
         if updated_ids:
@@ -505,3 +590,27 @@ async def bulk_action_users(
         updated_ids=updated_ids,
         skipped_items=skipped_items,
     )
+
+
+async def get_account_policy() -> AdminAccountPolicyResponse:
+    await reconcile_admin_accounts(notify=True)
+    summary = await get_account_policy_summary()
+    return AdminAccountPolicyResponse(**summary)
+
+
+async def review_backup_account(
+    user_id: str,
+    payload: AdminAccountApprovalRequest,
+    *,
+    admin_id: str,
+) -> AdminUserResponse:
+    user = await approve_or_reject_backup_account(
+        user_id,
+        admin_id=admin_id,
+        approve=payload.approve,
+        current_password=payload.current_password,
+        totp_code=payload.totp_code,
+        note=payload.note,
+    )
+    return to_admin_user_response(user)
+

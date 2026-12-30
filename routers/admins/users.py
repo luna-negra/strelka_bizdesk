@@ -3,6 +3,8 @@ from fastapi import Depends, Query
 from strelka.authentications import require_admin
 from strelka.middlewares.authentication import StrelkaAuthUsers
 from schemas.admin_users import (
+    AdminAccountApprovalRequest,
+    AdminAccountPolicyResponse,
     AdminRevokeTokensResponse,
     AdminUpdatePermissionsRequest,
     AdminUpdateStatusRequest,
@@ -16,10 +18,12 @@ from services.admin_users import (
     bulk_action_users as bulk_action_users_service,
     delete_user as delete_user_service,
     disable_user_two_factor as disable_user_two_factor_service,
+    get_account_policy as get_account_policy_service,
     get_user_detail as get_user_detail_service,
     get_user_kpis as get_user_kpis_service,
     list_users as list_users_service,
     recover_user as recover_user_service,
+    review_backup_account as review_backup_account_service,
     revoke_user_tokens as revoke_user_tokens_service,
     update_user_permissions as update_user_permissions_service,
     update_user_status as update_user_status_service,
@@ -51,6 +55,11 @@ async def list_users(
 @router.get("/kpis", response_model=AdminUserKpisResponse, summary="회원 현황 KPI 조회")
 async def get_user_kpis():
     return await get_user_kpis_service()
+
+
+@router.get("/policy", response_model=AdminAccountPolicyResponse, summary="계정 제한 정책 현황 조회")
+async def get_account_policy():
+    return await get_account_policy_service()
 
 
 @router.post(
@@ -115,7 +124,7 @@ async def delete_user(
     "/{user_id}/recover",
     response_model=AdminUserResponse,
     summary="삭제/탈퇴 회원 복구 (Soft Delete 해제: is_deleted=False, 비활성 유지)",
-    description="is_deleted=True인 계정의 삭제 상태만 해제(is_deleted=False)합니다. 보안상 관리자가 임의로 계정을 활성화하지 않으며(is_active=False 유지), 사용자는 이메일 인증(/users/resend-verification -> /users/verify-email)을 통해 직접 계정을 활성화해야 합니다.",
+    description="is_deleted=True인 계정의 삭제 상태만 해제(is_deleted=False)하며 최대 2계정 제한을 검사합니다. 복구 후에도 is_active=False가 유지되며 미승인 계정은 메인 관리자 승인 절차를 거쳐야 합니다.",
 )
 async def recover_user(
     user_id: str,
@@ -140,10 +149,25 @@ async def revoke_user_tokens(
     "/{user_id}/disable-2fa",
     response_model=AdminUserResponse,
     summary="관리자 2단계 인증(2FA) 강제 해제",
-    description="2FA 분실 등 사유로 로그인이 불가한 사용자의 2단계 인증을 강제 해제(시크릿 초기화)하고 모든 활성 토큰/세션을 폐기합니다.",
+    description="2FA 분실 등 사유로 로그인이 불가한 사용자의 2단계 인증을 강제 해제(시크릿 초기화)하고 모든 활성 토큰/세션을 폐기합니다. 다음 로그인 시 2FA 재등록이 강제됩니다.",
 )
 async def disable_user_two_factor(
     user_id: str,
     current_admin: StrelkaAuthUsers = Depends(require_admin),
 ):
     return await disable_user_two_factor_service(user_id, admin_id=current_admin.id)
+
+
+@router.post(
+    "/{user_id}/approval",
+    response_model=AdminUserResponse,
+    summary="백업 계정 승인/거절 (메인 관리자 비밀번호 + 2FA 재인증 필수)",
+    description="메인 관리자가 본인 비밀번호와 TOTP 6자리 코드를 재인증한 뒤 백업 계정을 승인 또는 거절합니다. 최대 2계정(메인 1 + 백업 1) 제한을 초과할 수 없습니다.",
+)
+async def review_backup_account(
+    user_id: str,
+    payload: AdminAccountApprovalRequest,
+    current_admin: StrelkaAuthUsers = Depends(require_admin),
+):
+    return await review_backup_account_service(user_id, payload, admin_id=current_admin.id)
+

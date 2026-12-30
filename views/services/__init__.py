@@ -35,10 +35,14 @@ __all__ = [
 
 # import modules
 import base64
+import inspect
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
+from functools import wraps
 from fastapi import Request
+from fastapi.responses import RedirectResponse
 from typing import Any
+from services.account_security import get_account_setup_redirect_url
 from services.oauth import get_oauth_login_path
 from strelka.views import (
     collect_menu_paths,
@@ -69,7 +73,7 @@ from .. import (
     render_table_skeleton,
     sanitize_next_url,
     scroll_to_hash,
-    service_layout,
+    service_layout as _core_service_layout,
     set_loading,
     sidebar_layout,
     static_url,
@@ -100,6 +104,30 @@ def get_service_menu_items(user: Any = None, *, request: Request | None = None) 
 
 
 @contextmanager
+def service_layout(
+    *,
+    show_auth_actions: bool | None = None,
+    show_signin_action: bool | None = None,
+    show_signup_action: bool | None = False,
+    show_admin_link: bool | None = None,
+    admin_path: str = "/admins",
+    admin_label: str | None = None,
+    **kwargs,
+) -> Iterator[Any]:
+    """Project-level wrapper around core service_layout that hides signup actions by default."""
+    with _core_service_layout(
+        show_auth_actions=show_auth_actions,
+        show_signin_action=show_signin_action,
+        show_signup_action=show_signup_action,
+        show_admin_link=show_admin_link,
+        admin_path=admin_path,
+        admin_label=admin_label,
+        **kwargs,
+    ) as handle:
+        yield handle
+
+
+@contextmanager
 def service_dashboard_layout(
     *,
     title: str | None = None,
@@ -114,6 +142,11 @@ def service_dashboard_layout(
     footer_links: Sequence[dict[str, Any]] | None = None,
     footer_slot: Callable[[], Any] | None = None,
     header_right_slot: Callable[[], Any] | None = None,
+    sidebar_top_slot: Callable[[], Any] | None = None,
+    sidebar_bottom_slot: Callable[[], Any] | None = None,
+    show_admin_link: bool | None = None,
+    admin_path: str = "/admins",
+    admin_label: str | None = None,
     **kwargs,
 ) -> Iterator[Any]:
     resolved_user = user if user is not None else get_request_user(request)
@@ -137,9 +170,27 @@ def service_dashboard_layout(
         footer_links=footer_links,
         footer_slot=footer_slot,
         header_right_slot=header_right_slot,
+        sidebar_top_slot=sidebar_top_slot,
+        sidebar_bottom_slot=sidebar_bottom_slot,
+        show_admin_link=show_admin_link,
+        admin_path=admin_path,
+        admin_label=admin_label,
         **kwargs,
     ) as handle:
         yield handle
+
+
+_TWO_FACTOR_EXEMPT_PATHS = frozenset({"/profile", "/disable-2fa", "/signin", "/signup", "/oauth/complete"})
+
+
+def _extract_request(args: tuple[Any, ...], kwargs: dict[str, Any]) -> Request | None:
+    req = kwargs.get("request")
+    if isinstance(req, Request):
+        return req
+    for arg in args:
+        if isinstance(arg, Request):
+            return arg
+    return None
 
 
 def service_page(
@@ -162,8 +213,7 @@ def service_page(
     """
     Decorator for service NiceGUI pages under views/services/ and views/.
     - Supports declarative route guards: auth_required, roles, permissions, guest_only.
-    - Configure sidebar menu order & nested submenus centrally in views/services/menus.py
-      (optional `menu_label`/`menu_label_key` fallback registration still works if omitted from menus.py).
+    - Enforces email verification and mandatory 2FA enrollment (when enabled in settings.AUTH) on authenticated service pages (except /profile and /disable-2fa).
     """
     normalized = path.strip("/")
     resolved_path = f"/{normalized}" if normalized else "/"
@@ -179,7 +229,7 @@ def service_page(
             permissions=permissions,
         )
 
-    return strelka_page(
+    page_decorator = strelka_page(
         path=resolved_path,
         auth_required=auth_required,
         roles=roles,
@@ -190,6 +240,27 @@ def service_page(
         forbidden_redirect_seconds=forbidden_redirect_seconds,
         **kwargs,
     )
+
+    if not auth_required or resolved_path in _TWO_FACTOR_EXEMPT_PATHS:
+        return page_decorator
+
+    def _register(func):
+        @wraps(func)
+        async def _guarded(*args, **fn_kwargs):
+            req = _extract_request(args, fn_kwargs)
+            resolved_user = get_request_user(req) if req is not None else None
+            if resolved_user is not None:
+                setup_redirect = await get_account_setup_redirect_url(resolved_user.id)
+                if setup_redirect:
+                    return RedirectResponse(url=setup_redirect, status_code=303)
+            result = func(*args, **fn_kwargs)
+            if inspect.isawaitable(result):
+                return await result
+            return result
+
+        return page_decorator(_guarded)
+
+    return _register
 
 
 _OAUTH_SVG_ICONS: dict[str, str] = {

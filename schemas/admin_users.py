@@ -62,3 +62,21 @@ class AdminUserBulkActionResponse(BaseModel):
     skipped_count: int
     updated_ids: list[str] = Field(default_factory=list)
     skipped_items: list[AdminUserBulkSkippedItem] = Field(default_factory=list)
+
+
+class AdminAccountApprovalRequest(BaseModel):
+    approve: bool
+    current_password: str = Field(min_length=1)
+    totp_code: str | None = Field(default=None, max_length=16)
+    note: str | None = Field(default=None, max_length=255)
+
+
+class AdminAccountPolicyResponse(BaseModel):
+    max_accounts: int = 2
+    non_deleted_count: int = 0
+    approved_count: int = 0
+    pending_count: int = 0
+    blocked_count: int = 0
+    rejected_count: int = 0
+    limit_exceeded: bool = False
+

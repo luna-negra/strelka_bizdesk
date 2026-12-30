@@ -28,10 +28,14 @@ __all__ = [
 ]
 
 # import modules
+import inspect
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
+from functools import wraps
 from fastapi import Request
+from fastapi.responses import RedirectResponse
 from typing import Any
+from services.account_security import get_account_setup_redirect_url
 from strelka.views import (
     admin_layout as _core_admin_layout,
     collect_menu_paths,
@@ -126,6 +130,16 @@ def admin_layout(
         yield handle
 
 
+def _extract_request(args: tuple[Any, ...], kwargs: dict[str, Any]) -> Request | None:
+    req = kwargs.get("request")
+    if isinstance(req, Request):
+        return req
+    for arg in args:
+        if isinstance(arg, Request):
+            return arg
+    return None
+
+
 def admin_page(
     path: str,
     *,
@@ -144,8 +158,7 @@ def admin_page(
     """
     Decorator for admin pages under views/admins/.
     - Automatically prefixes '/admins' and enforces admin authentication/role checks.
-    - Configure sidebar menu order & nested submenus centrally in views/admins/menus.py
-      (optional `menu_label`/`menu_label_key` fallback registration still works if omitted from menus.py).
+    - Enforces email verification and mandatory 2FA enrollment (when enabled in settings.AUTH) by redirecting to /profile.
     """
     normalized = path.strip("/")
     prefixed_path = f"/admins/{normalized}" if normalized else "/admins"
@@ -161,7 +174,7 @@ def admin_page(
             permissions=permissions,
         )
 
-    return strelka_page(
+    page_decorator = strelka_page(
         path=prefixed_path,
         auth_required=True,
         roles=roles,
@@ -172,3 +185,21 @@ def admin_page(
         forbidden_redirect_seconds=forbidden_redirect_seconds,
         **kwargs,
     )
+
+    def _register(func):
+        @wraps(func)
+        async def _guarded(*args, **fn_kwargs):
+            req = _extract_request(args, fn_kwargs)
+            resolved_user = get_request_user(req) if req is not None else None
+            if resolved_user is not None:
+                setup_redirect = await get_account_setup_redirect_url(resolved_user.id)
+                if setup_redirect:
+                    return RedirectResponse(url=setup_redirect, status_code=303)
+            result = func(*args, **fn_kwargs)
+            if inspect.isawaitable(result):
+                return await result
+            return result
+
+        return page_decorator(_guarded)
+
+    return _register

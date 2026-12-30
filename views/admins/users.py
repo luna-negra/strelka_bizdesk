@@ -2,8 +2,10 @@
 from fastapi import Request
 from pydantic import ValidationError
 from strelka.authentications import is_two_factor_enabled
-from strelka.exceptions import ServiceError
+from strelka.exceptions import ServiceError, ServiceUnavailableError
+from strelka.views import extract_error_message
 from schemas.admin_users import (
+    AdminAccountApprovalRequest,
     AdminUpdatePermissionsRequest,
     AdminUpdateStatusRequest,
     AdminUserBulkAction,
@@ -14,10 +16,12 @@ from services.admin_users import (
     bulk_action_users,
     delete_user,
     disable_user_two_factor,
+    get_account_policy,
     get_user_detail,
     get_user_kpis,
     list_users,
     recover_user,
+    review_backup_account,
     revoke_user_tokens,
     update_user_permissions,
     update_user_status,
@@ -67,6 +71,10 @@ async def admin_users_page(request: Request, status: str = "all"):
         kpi_row = ui.row().classes("w-full gap-4 flex-wrap")
         render_kpi_skeleton(3, show_subtitle=False, container=kpi_row)
 
+        # Internal 2-account policy banner (1 primary + 1 backup)
+        policy_banner = ui.row().classes("w-full")
+        policy_banner.visible = False
+
         # Search & Filter bar
         with ui.card().classes("w-full p-4 bg-white border border-slate-200 shadow-sm"):
             with ui.row().classes("w-full items-center gap-3 flex-wrap"):
@@ -98,6 +106,8 @@ async def admin_users_page(request: Request, status: str = "all"):
             "email",
             "nickname",
             "role",
+            "is_primary_admin",
+            "approval_status",
             "permissions",
             "is_active",
             "is_deleted",
@@ -110,12 +120,16 @@ async def admin_users_page(request: Request, status: str = "all"):
             AdminUserResponse,
             include=table_include,
             align_map={
+                "is_primary_admin": "center",
+                "approval_status": "center",
                 "is_active": "center",
                 "is_deleted": "center",
                 "two_factor_enabled": "center",
                 "failed_access": "center",
             },
             field_overrides={
+                "is_primary_admin": "account_type_text",
+                "approval_status": "approval_status_text",
                 "permissions": "permissions_text",
                 "two_factor_enabled": "two_factor_text",
                 "failed_access": "failed_access_text",
@@ -130,6 +144,14 @@ async def admin_users_page(request: Request, status: str = "all"):
         deleted_opt_label = t("admin_users.deleted_opt", request=request)
         two_factor_on_label = t("admin_users.two_factor_on", request=request)
         two_factor_off_label = t("admin_users.two_factor_off", request=request)
+        primary_admin_label = t("admin_users.primary_admin_badge", request=request)
+        backup_account_label = t("admin_users.backup_account_badge", request=request)
+        approval_labels = {
+            "approved": t("admin_users.approval_approved", request=request),
+            "pending": t("admin_users.approval_pending", request=request),
+            "rejected": t("admin_users.approval_rejected", request=request),
+            "blocked": t("admin_users.approval_blocked", request=request),
+        }
 
         with ui.card().classes("w-full p-4 bg-white border border-slate-200 shadow-sm").props(
             "id=admin-users-list"
@@ -183,7 +205,7 @@ async def admin_users_page(request: Request, status: str = "all"):
                         borderless
                         emit-value
                         map-options
-                        :disable="props.row.is_deleted"
+                        :disable="props.row.is_deleted || props.row.approval_status !== 'approved' || props.row.is_primary_admin"
                         :options="[{{label: '{active_opt_label}', value: true}}, {{label: '{inactive_opt_label}', value: false}}]"
                         :model-value="props.row.is_active"
                         @update:model-value="(val) => $parent.$emit('change_active', {{id: props.row.id, value: val}})"
@@ -201,6 +223,7 @@ async def admin_users_page(request: Request, status: str = "all"):
                         borderless
                         emit-value
                         map-options
+                        :disable="props.row.is_primary_admin"
                         :options="[{{label: '{normal_opt_label}', value: false}}, {{label: '{deleted_opt_label}', value: true}}]"
                         :model-value="props.row.is_deleted"
                         @update:model-value="(val) => $parent.$emit('change_deleted', {{id: props.row.id, value: val}})"
@@ -281,6 +304,7 @@ async def admin_users_page(request: Request, status: str = "all"):
                     )
                     kpi_res = await get_user_kpis()
                     roles_res = await list_roles()
+                    policy_res = await get_account_policy()
             except ServiceError as exc:
                 if not state["initial_loaded"]:
                     kpi_row.clear()
@@ -288,6 +312,36 @@ async def admin_users_page(request: Request, status: str = "all"):
                 return
 
             state["initial_loaded"] = True
+
+            policy_banner.clear()
+            policy_banner.visible = True
+            banner_cls = (
+                "border-red-400 bg-red-50 text-red-800"
+                if policy_res.limit_exceeded or policy_res.blocked_count > 0
+                else (
+                    "border-amber-400 bg-amber-50 text-amber-900"
+                    if policy_res.pending_count > 0
+                    else "border-slate-200 bg-slate-50 text-slate-700"
+                )
+            )
+            with policy_banner:
+                with ui.card().classes(f"w-full p-3 border shadow-none {banner_cls}"):
+                    with ui.row().classes("w-full items-center justify-between gap-2 flex-wrap"):
+                        ui.label(
+                            t(
+                                "admin_users.policy_summary",
+                                request=request,
+                                count=policy_res.non_deleted_count,
+                                max_accounts=policy_res.max_accounts,
+                                approved=policy_res.approved_count,
+                                pending=policy_res.pending_count,
+                                blocked=policy_res.blocked_count,
+                            )
+                        ).classes("text-xs font-medium")
+                        if policy_res.pending_count > 0:
+                            ui.label(t("admin_users.policy_pending_hint", request=request)).classes(
+                                "text-xs font-semibold"
+                            )
 
             new_role_options = {"": t("admin_users.role_all", request=request)}
             for role_item in roles_res.items:
@@ -339,6 +393,10 @@ async def admin_users_page(request: Request, status: str = "all"):
                     "email": str(item.email),
                     "nickname": item.nickname,
                     "role": item.role,
+                    "is_primary_admin": bool(item.is_primary_admin),
+                    "account_type_text": primary_admin_label if item.is_primary_admin else backup_account_label,
+                    "approval_status": item.approval_status,
+                    "approval_status_text": approval_labels.get(item.approval_status, item.approval_status),
                     "permissions_text": ", ".join(item.permissions) if item.permissions else "-",
                     "is_active": bool(item.is_active),
                     "is_deleted": bool(item.is_deleted),
@@ -370,6 +428,7 @@ async def admin_users_page(request: Request, status: str = "all"):
 
             try:
                 target = await get_user_detail(user_id)
+                acting_profile = await get_user_detail(admin_id) if admin_id else None
                 roles_res = await list_roles()
                 perms_res = await list_permissions()
             except ServiceError as exc:
@@ -425,6 +484,81 @@ async def admin_users_page(request: Request, status: str = "all"):
                         f"{t('fields.two_factor_enabled', request=request)}: "
                         f"{two_factor_on_label if target.two_factor_enabled else two_factor_off_label}"
                     ).classes("text-xs text-slate-500")
+                    ui.label(
+                        f"{t('admin_users.account_type_label', request=request)}: "
+                        f"{primary_admin_label if target.is_primary_admin else backup_account_label} / "
+                        f"{t('admin_users.approval_status_label', request=request)}: "
+                        f"{approval_labels.get(target.approval_status, target.approval_status)}"
+                    ).classes("text-xs text-slate-500")
+                    if target.approval_note:
+                        ui.label(
+                            f"{t('admin_users.approval_note_label', request=request)}: {target.approval_note}"
+                        ).classes("text-xs text-slate-500")
+
+                is_acting_primary = bool(acting_profile and acting_profile.is_primary_admin)
+                if (
+                    is_acting_primary
+                    and not target.is_primary_admin
+                    and not target.is_deleted
+                    and target.approval_status in ("pending", "rejected")
+                ):
+                    with ui.card().classes("w-full p-4 mb-3 border border-amber-300 bg-amber-50 shadow-none"):
+                        ui.label(t("admin_users.approval_section_title", request=request)).classes(
+                            "text-sm font-bold text-amber-900 mb-1"
+                        )
+                        ui.label(t("admin_users.approval_section_desc", request=request)).classes(
+                            "text-xs text-amber-800 mb-3"
+                        )
+                        approval_pw = ui.input(
+                            t("profile.current_pw", request=request),
+                            password=True,
+                            password_toggle_button=True,
+                        ).props("outlined dense bg-color=white").classes("w-full mb-2")
+                        approval_totp = ui.input(
+                            t("auth.two_factor_code_label", request=request),
+                            placeholder="123456",
+                        ).props("outlined dense bg-color=white maxlength=12 inputmode=numeric").classes("w-full mb-2")
+                        approval_note_input = ui.input(
+                            t("admin_users.approval_note_label", request=request),
+                        ).props("outlined dense bg-color=white").classes("w-full mb-2")
+                        approval_err = ui.label("").classes("text-xs text-red-600 mb-2")
+                        approval_err.visible = False
+
+                        async def _submit_approval(approve: bool) -> None:
+                            approval_err.visible = False
+                            try:
+                                payload = AdminAccountApprovalRequest(
+                                    approve=approve,
+                                    current_password=approval_pw.value or "",
+                                    totp_code=(approval_totp.value or "").strip() or None,
+                                    note=(approval_note_input.value or "").strip() or None,
+                                )
+                                await review_backup_account(target.id, payload, admin_id=admin_id)
+                            except (ValidationError, ServiceError) as exc:
+                                msg = extract_error_message(exc, request=request)
+                                approval_err.text = msg
+                                approval_err.visible = True
+                                if isinstance(exc, ServiceUnavailableError):
+                                    notify_error(msg, request=request)
+                                return
+
+                            notify_success(
+                                t("admin_users.approval_done_approve", request=request)
+                                if approve
+                                else t("admin_users.approval_done_reject", request=request)
+                            )
+                            dialog.close()
+                            await load_users()
+
+                        with ui.row().classes("w-full justify-end gap-2"):
+                            ui.button(
+                                t("admin_users.approval_reject_btn", request=request),
+                                on_click=lambda: _submit_approval(False),
+                            ).props("outline color=negative no-caps dense")
+                            ui.button(
+                                t("admin_users.approval_approve_btn", request=request),
+                                on_click=lambda: _submit_approval(True),
+                            ).props("color=positive no-caps dense")
 
                 ui.separator().classes("mb-4")
 
@@ -519,7 +653,7 @@ async def admin_users_page(request: Request, status: str = "all"):
                         ui.button(t("admin_users.force_signout", request=request), on_click=handle_force_signout).props(
                             "outline color=orange no-caps"
                         )
-                        if target.two_factor_enabled:
+                        if target.two_factor_enabled and (not target.is_primary_admin or is_acting_primary):
                             ui.button(
                                 t("admin_users.force_disable_2fa", request=request),
                                 on_click=handle_force_disable_2fa,

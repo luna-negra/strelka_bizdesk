@@ -42,6 +42,14 @@ async def app_lifespan(app: FastAPI):
         # 2) Start non-blocking notification dispatcher worker
         await start_notification_worker()
 
+        # 2b) Reconcile primary/backup admin account policy (max 2 accounts, approval state)
+        try:
+            from services.account_security import reconcile_admin_accounts
+        except ImportError:
+            reconcile_admin_accounts = None
+        if callable(reconcile_admin_accounts):
+            await reconcile_admin_accounts(notify=True)
+
         # 3) Register built-in tasks and auto-import custom tasks/*.py modules
         task_manager = get_task_manager()
         register_builtin_tasks(task_manager)
@@ -84,13 +92,15 @@ service_app = FastAPI(
     openapi_url=f"{API_PREFIX}/openapi.json",
     lifespan=app_lifespan,
 )
+from services.account_security import require_two_factor_enrolled
+
 admin_app = FastAPI(
     title=ADMIN_APP_NAME,
     description=f"{ADMIN_APP_NAME} Application",
     docs_url="/docs",
     redoc_url="/redoc",
     openapi_url="/openapi.json",
-    dependencies=[Depends(require_admin)],
+    dependencies=[Depends(require_admin), Depends(require_two_factor_enrolled)],
 )
 
 register_exception_handlers(service_app)

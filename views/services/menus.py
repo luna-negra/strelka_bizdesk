@@ -22,4 +22,10 @@ SERVICE_MENU_ITEMS: list[dict[str, Any]] = [
         "path": "/dashboard",
         "icon": "dashboard",
     },
+    {
+        "label_key": "businesses.service_menu",
+        "label": "사업 현황",
+        "path": "/businesses",
+        "icon": "business",
+    },
 ]

@@ -2,6 +2,7 @@ __all__ = [
     "account_recovery_service",
     "change_password",
     "confirm_account_recovery",
+    "confirm_my_email_verification",
     "confirm_password_reset",
     "confirm_two_factor",
     "disable_two_factor",
@@ -11,6 +12,7 @@ __all__ = [
     "request_account_recovery",
     "request_password_reset",
     "resend_verification_email",
+    "send_my_email_verification_code",
     "setup_two_factor",
     "signup_user",
     "to_user_profile",
@@ -22,7 +24,14 @@ __all__ = [
 ]
 
 # import modules
+import hashlib
+import hmac
+import json
+import secrets
+import time
+from datetime import datetime
 from sqlalchemy import or_, select, update
+from strelka import settings as strelka_settings
 from strelka.authentications import (
     AccountRecoveryConfirmRequest,
     AccountRecoveryRequest,
@@ -47,6 +56,7 @@ from strelka.authentications import (
     is_two_factor_enabled,
     verify_password,
 )
+from strelka.databases import get_db_conn
 from strelka.exceptions import (
     BadRequestError,
     ConflictError,
@@ -54,17 +64,27 @@ from strelka.exceptions import (
     NotFoundError,
     ServiceError,
     ServiceUnavailableError,
+    TooManyRequestsError,
     UnauthorizedError,
 )
 from strelka.loggers import Logger
+from strelka.mails import render_verification_email, send_mail
 from models.users import Users
 from schemas.users import (
+    EmailVerificationCodeConfirmRequest,
     UserProfileResponse,
     UserProfileUpdateRequest,
     UserWithdrawRequest,
     UsersSchema,
 )
 from . import get_storage_db
+from .account_security import (
+    APPROVAL_APPROVED,
+    APPROVAL_PENDING,
+    MAX_ALLOWED_ACCOUNTS,
+    get_account_policy_summary,
+    is_primary_admin_user,
+)
 from .auth import auth_service, two_factor_challenge_service, two_factor_reset_service
 from .rbac import get_role_default_permissions
 
@@ -90,6 +110,12 @@ def to_user_profile(user: Users) -> UserProfileResponse:
         two_factor_enabled_at=getattr(user, "two_factor_enabled_at", None),
         last_access_dt=getattr(user, "last_access_dt", None),
         created_at=user.created_at,
+        is_primary_admin=bool(getattr(user, "is_primary_admin", False)),
+        approval_status=str(getattr(user, "approval_status", APPROVAL_PENDING) or APPROVAL_PENDING),
+        approved_by=getattr(user, "approved_by", None),
+        approved_at=getattr(user, "approved_at", None),
+        approval_note=getattr(user, "approval_note", None),
+        email_verified_at=getattr(user, "email_verified_at", None),
     )
 
 
@@ -112,150 +138,24 @@ async def get_authenticated_db_user(storage_db, user_id: str) -> Users:
     return user
 
 
-async def signup_user(payload: UsersSchema) -> SignupResponse:
-    storage_db = get_storage_db()
-
-    normalized_email = payload.email.strip().lower()
-    normalized_nickname = payload.nickname.strip()
-
-    async with storage_db.transaction():
-        existing = await storage_db.select(
-            select(Users).where(
-                or_(
-                    Users.email == normalized_email,
-                    Users.nickname == normalized_nickname,
-                )
-            )
-        )
-        if existing:
-            raise ConflictError(
-                "Email or nickname is already registered.",
-                code="USER_ALREADY_EXISTS",
-            )
-
-        data = payload.model_dump()
-        data["email"] = normalized_email
-        data["nickname"] = normalized_nickname
-        data["password"] = hash_password(payload.password)
-        data["role"] = "user"
-        data["permissions"] = await get_role_default_permissions("user")
-
-        new_user = Users(**data)
-        require_verification = is_email_verification_required()
-        if not require_verification and hasattr(new_user, "activate"):
-            new_user.activate()
-
-        await storage_db.insert(model_instance=new_user)
-
-    if require_verification:
-        try:
-            await verification_service.issue_and_send(
-                email=new_user.email,
-                recipient_name=new_user.nickname,
-            )
-        except ServiceError:
-            raise
-        except Exception as e:
-            if AUTH_LOGGER:
-                AUTH_LOGGER.error(f"failed to send verification email to '{new_user.email}': {e}")
-            raise ServiceUnavailableError(
-                "Account created, but failed to send verification email. Please try resending.",
-                code="VERIFICATION_EMAIL_FAILED",
-            )
-
-        return SignupResponse(
-            id=str(new_user.id),
-            accessor=new_user.email,
-            is_active=bool(new_user.is_active),
-            verification_required=True,
-            message="Account created. Please verify your email with the code sent to your inbox.",
-        )
-
-    return SignupResponse(
-        id=str(new_user.id),
-        accessor=new_user.email,
-        is_active=bool(new_user.is_active),
-        verification_required=False,
-        message="Account created and activated.",
+async def signup_user(_payload: UsersSchema) -> SignupResponse:
+    raise ForbiddenError(
+        "Public signup is disabled. Internal accounts must be provisioned by an administrator.",
+        code="SIGNUP_DISABLED",
     )
 
 
-async def verify_user_email(payload: EmailVerificationRequest) -> VerificationActionResponse:
-    storage_db = get_storage_db()
-
-    normalized_email = payload.email.strip().lower()
-    rows = await storage_db.select(select(Users).where(Users.email == normalized_email))
-    user = rows[0] if rows else None
-
-    if user is None or getattr(user, "is_deleted", False):
-        raise NotFoundError(
-            "User not found.",
-            code="USER_NOT_FOUND",
-        )
-
-    if getattr(user, "is_active", False):
-        return VerificationActionResponse(
-            verified=True,
-            message="Account is already active.",
-        )
-
-    await verification_service.verify_code(email=normalized_email, code=payload.code)
-
-    if hasattr(user, "activate"):
-        user.activate()
-
-    update_values: dict = {"is_active": True}
-    if hasattr(user, "failed_access"):
-        update_values["failed_access"] = user.failed_access
-
-    await storage_db.update(
-        update(Users)
-        .where(Users.id == user.id)
-        .values(**update_values)
-    )
-    return VerificationActionResponse(
-        verified=True,
-        message="Email verified. Your account is now active.",
+async def verify_user_email(_payload: EmailVerificationRequest) -> VerificationActionResponse:
+    raise ForbiddenError(
+        "Public email verification is disabled. Backup accounts require primary administrator approval.",
+        code="EMAIL_VERIFICATION_DISABLED",
     )
 
 
-async def resend_verification_email(payload: ResendVerificationRequest) -> VerificationActionResponse:
-    storage_db = get_storage_db()
-
-    normalized_email = payload.email.strip().lower()
-    rows = await storage_db.select(select(Users).where(Users.email == normalized_email))
-    user = rows[0] if rows else None
-
-    if user is None or getattr(user, "is_deleted", False):
-        raise NotFoundError(
-            "User account not found.",
-            code="USER_NOT_FOUND",
-        )
-
-    if getattr(user, "is_active", False):
-        raise BadRequestError(
-            "This account is already active.",
-            code="ACCOUNT_ALREADY_ACTIVE",
-        )
-
-    try:
-        await verification_service.issue_and_send(
-            email=user.email,
-            recipient_name=getattr(user, "nickname", None),
-        )
-    except ServiceError:
-        raise
-    except Exception as e:
-        if AUTH_LOGGER:
-            AUTH_LOGGER.error(f"failed to resend verification email to '{user.email}': {e}")
-        raise ServiceUnavailableError(
-            "Failed to send verification email. Please try again shortly.",
-            code="MAIL_SEND_FAILED",
-        ) from e
-
-    return VerificationActionResponse(
-        verified=False,
-        message="Verification code has been sent to your email.",
+async def resend_verification_email(_payload: ResendVerificationRequest) -> VerificationActionResponse:
+    raise ForbiddenError(
+        "Public email verification is disabled. Backup accounts require primary administrator approval.",
+        code="EMAIL_VERIFICATION_DISABLED",
     )
 
 
@@ -470,6 +370,12 @@ async def withdraw_account(user_id: str, payload: UserWithdrawRequest) -> Action
     storage_db = get_storage_db()
     user = await get_authenticated_db_user(storage_db, user_id)
 
+    if is_primary_admin_user(user):
+        raise BadRequestError(
+            "The primary administrator account cannot be withdrawn.",
+            code="PRIMARY_ADMIN_PROTECTED",
+        )
+
     if not verify_password(payload.password, user.password):
         await _handle_wrong_password(
             storage_db=storage_db,
@@ -597,6 +503,13 @@ async def confirm_account_recovery(payload: AccountRecoveryConfirmRequest) -> Ac
             code="USER_NOT_DELETED",
         )
 
+    policy = await get_account_policy_summary()
+    if int(policy["non_deleted_count"]) >= MAX_ALLOWED_ACCOUNTS:
+        raise ForbiddenError(
+            f"Maximum account limit ({MAX_ALLOWED_ACCOUNTS}) reached. Delete an extra account before recovering.",
+            code="ACCOUNT_LIMIT_EXCEEDED",
+        )
+
     update_values: dict = {"password": hash_password(payload.new_password)}
     if hasattr(user, "recover_row"):
         user.recover_row()
@@ -605,7 +518,19 @@ async def confirm_account_recovery(payload: AccountRecoveryConfirmRequest) -> Ac
         user.is_deleted = False
         update_values["is_deleted"] = False
 
-    if hasattr(user, "activate"):
+    requires_reapproval = (
+        not bool(getattr(user, "is_primary_admin", False))
+        and str(getattr(user, "approval_status", APPROVAL_PENDING) or APPROVAL_PENDING) != APPROVAL_APPROVED
+    )
+    if requires_reapproval:
+        update_values["approval_status"] = APPROVAL_PENDING
+        update_values["is_active"] = False
+        user.approval_status = APPROVAL_PENDING
+        user.is_active = False
+        if hasattr(user, "failed_access"):
+            user.failed_access = 0
+            update_values["failed_access"] = 0
+    elif hasattr(user, "activate"):
         user.activate()
         update_values["is_active"] = user.is_active
         if hasattr(user, "failed_access"):
@@ -626,11 +551,17 @@ async def confirm_account_recovery(payload: AccountRecoveryConfirmRequest) -> Ac
     await auth_service.revoke_all_for_user(str(user.id))
 
     if AUTH_LOGGER:
-        AUTH_LOGGER.info(f"account recovered with new password and activated for user '{user.id}'")
+        AUTH_LOGGER.info(
+            f"account recovered with new password (reapproval_required={requires_reapproval}) for user '{user.id}'"
+        )
 
     return ActionStatusResponse(
         success=True,
-        message="Account has been recovered with a new password. Please sign in.",
+        message=(
+            "Account has been recovered and is waiting for primary administrator approval."
+            if requires_reapproval
+            else "Account has been recovered with a new password. Please sign in."
+        ),
     )
 
 
@@ -753,3 +684,189 @@ async def disable_two_factor(user_id: str, payload: TwoFactorDisableRequest) -> 
         success=True,
         message="Two-factor authentication has been disabled. Please sign in again.",
     )
+
+
+def _get_email_verify_settings() -> dict[str, int | str]:
+    auth_cfg = getattr(strelka_settings, "AUTH", None)
+    cfg = auth_cfg if isinstance(auth_cfg, dict) else {}
+    app_key = str(getattr(strelka_settings, "APP_KEY", "strelka") or "strelka").strip().lower()
+    raw_prefix = str(cfg.get("verification_prefix") or f"{app_key}:auth:email_verify:")
+    prefix = raw_prefix if raw_prefix.endswith(":") else f"{raw_prefix}:"
+    return {
+        "cache_alias": str(cfg.get("cache_alias") or "cache"),
+        "prefix": f"{prefix}profile:",
+        "ttl": max(60, int(cfg.get("verification_ttl") or 600)),
+        "code_length": max(4, min(12, int(cfg.get("verification_code_length") or 6))),
+        "max_attempts": max(1, int(cfg.get("verification_max_attempts") or 5)),
+        "cooldown": max(10, int(cfg.get("verification_resend_cooldown") or 60)),
+    }
+
+
+def _hash_email_verify_code(user_id: str, code: str) -> str:
+    return hashlib.sha256(f"{user_id}:{code.strip()}".encode("utf-8")).hexdigest()
+
+
+def _get_cache_db_or_raise(cache_alias: str):
+    cache_db = get_db_conn(alias=cache_alias)
+    if cache_db is None:
+        raise ServiceUnavailableError(
+            f"Cache connection '{cache_alias}' is not configured.",
+            code="CACHE_NOT_CONFIGURED",
+        )
+    return cache_db
+
+
+async def send_my_email_verification_code(user_id: str) -> ActionStatusResponse:
+    if not is_email_verification_required():
+        raise BadRequestError(
+            "Email verification is disabled for this application.",
+            code="EMAIL_VERIFICATION_DISABLED",
+        )
+
+    storage_db = get_storage_db()
+    user = await get_authenticated_db_user(storage_db, user_id)
+
+    if getattr(user, "email_verified_at", None) is not None:
+        raise BadRequestError(
+            "Your email address is already verified.",
+            code="EMAIL_ALREADY_VERIFIED",
+        )
+
+    vcfg = _get_email_verify_settings()
+    cache_db = _get_cache_db_or_raise(str(vcfg["cache_alias"]))
+    code_key = f"{vcfg['prefix']}{user.id}:code"
+    cooldown_key = f"{vcfg['prefix']}{user.id}:cooldown"
+
+    if await cache_db.select(cooldown_key):
+        raise TooManyRequestsError(
+            "Please wait before requesting another verification code.",
+            code="VERIFICATION_RESEND_COOLDOWN",
+        )
+
+    code_length = int(vcfg["code_length"])
+    ttl = int(vcfg["ttl"])
+    cooldown = int(vcfg["cooldown"])
+    code = "".join(str(secrets.randbelow(10)) for _ in range(code_length))
+    record = json.dumps(
+        {
+            "code_hash": _hash_email_verify_code(str(user.id), code),
+            "attempts": 0,
+            "expires_at": int(time.time()) + ttl,
+        }
+    )
+
+    await cache_db.insert(code_key, record, ex=ttl)
+    await cache_db.insert(cooldown_key, "1", ex=cooldown)
+
+    app_name = str(getattr(strelka_settings, "APP_NAME", "Biz Desk") or "Biz Desk")
+    subject = f"[{app_name}] 이메일 수신 인증"
+    body, html_body = render_verification_email(
+        code=code,
+        ttl_seconds=ttl,
+        service_name=app_name,
+        recipient_name=str(getattr(user, "nickname", None) or user.email),
+    )
+
+    try:
+        await send_mail(to=user.email, subject=subject, body=body, html=html_body)
+    except ServiceError:
+        await cache_db.delete(code_key)
+        await cache_db.delete(cooldown_key)
+        raise
+    except Exception as exc:
+        await cache_db.delete(code_key)
+        await cache_db.delete(cooldown_key)
+        if AUTH_LOGGER:
+            AUTH_LOGGER.error(f"failed to send profile email verification code to '{user.email}': {exc}")
+        raise ServiceUnavailableError(
+            "Failed to send verification email. Please try again shortly.",
+            code="MAIL_SEND_FAILED",
+        ) from exc
+
+    if AUTH_LOGGER:
+        AUTH_LOGGER.info(f"profile email verification code issued for user '{user.id}'")
+
+    return ActionStatusResponse(
+        success=True,
+        message="Verification code has been sent to your email address.",
+    )
+
+
+async def confirm_my_email_verification(
+    user_id: str,
+    payload: EmailVerificationCodeConfirmRequest,
+) -> UserProfileResponse:
+    if not is_email_verification_required():
+        raise BadRequestError(
+            "Email verification is disabled for this application.",
+            code="EMAIL_VERIFICATION_DISABLED",
+        )
+
+    storage_db = get_storage_db()
+    user = await get_authenticated_db_user(storage_db, user_id)
+
+    if getattr(user, "email_verified_at", None) is not None:
+        return to_user_profile(user)
+
+    vcfg = _get_email_verify_settings()
+    cache_db = _get_cache_db_or_raise(str(vcfg["cache_alias"]))
+    code_key = f"{vcfg['prefix']}{user.id}:code"
+    cooldown_key = f"{vcfg['prefix']}{user.id}:cooldown"
+
+    raw = await cache_db.select(code_key)
+    if not raw:
+        raise BadRequestError(
+            "Verification code has expired or was not requested.",
+            code="VERIFICATION_CODE_EXPIRED",
+        )
+
+    try:
+        record = json.loads(raw) if isinstance(raw, (str, bytes, bytearray)) else dict(raw)
+    except Exception:
+        await cache_db.delete(code_key)
+        raise BadRequestError(
+            "Verification code has expired or is invalid. Please request a new code.",
+            code="VERIFICATION_CODE_EXPIRED",
+        )
+
+    attempts = int(record.get("attempts") or 0)
+    max_attempts = int(vcfg["max_attempts"])
+    if attempts >= max_attempts:
+        await cache_db.delete(code_key)
+        raise TooManyRequestsError(
+            "Too many invalid verification attempts. Please request a new code.",
+            code="VERIFICATION_MAX_ATTEMPTS",
+        )
+
+    expected_hash = str(record.get("code_hash") or "")
+    provided_hash = _hash_email_verify_code(str(user.id), payload.code)
+    if not expected_hash or not hmac.compare_digest(expected_hash, provided_hash):
+        attempts += 1
+        if attempts >= max_attempts:
+            await cache_db.delete(code_key)
+            raise TooManyRequestsError(
+                "Too many invalid verification attempts. Please request a new code.",
+                code="VERIFICATION_MAX_ATTEMPTS",
+            )
+        remaining_ttl = max(1, int(record.get("expires_at") or int(time.time()) + 60) - int(time.time()))
+        record["attempts"] = attempts
+        await cache_db.insert(code_key, json.dumps(record), ex=remaining_ttl)
+        raise BadRequestError(
+            "Verification code is incorrect.",
+            code="INVALID_VERIFICATION_CODE",
+        )
+
+    now = datetime.utcnow()
+    await storage_db.update(
+        update(Users)
+        .where(Users.id == user.id)
+        .values(email_verified_at=now)
+    )
+    user.email_verified_at = now
+    await cache_db.delete(code_key)
+    await cache_db.delete(cooldown_key)
+
+    if AUTH_LOGGER:
+        AUTH_LOGGER.info(f"profile email verified for user '{user.id}'")
+
+    return to_user_profile(user)

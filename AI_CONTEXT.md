@@ -134,7 +134,7 @@ MongoDB 모델	strelka.databases.models.mongo / .users	MongoBase, Document, Inde
 NiceGUI 코어	strelka.views	strelka_page, service_layout, admin_layout, sidebar_layout, render_header, render_footer, render_theme_switcher, inject_theme_support, get_dark_mode_config, resolve_initial_theme, scroll_to_hash, render_kpi_cards, KpiCardItem, render_kpi_skeleton, render_card_skeleton, render_table_skeleton, render_loading_spinner, loading_scope, set_loading, build_table_columns, confirm_dialog, extract_error_message, notify_success, notify_error, notify_warning, notify_info, get_request_user, user_has_role, user_has_permission, static_url
 태스크	strelka.tasks	background_task, scheduled_task, enqueue_task, register_interval_task, get_task_manager
 다국어	strelka.i18n	t, get_current_locale, get_supported_locales, reload_translations
-메일	strelka.mails	send_mail, MailAttachment, InlineImage
+메일	strelka.mails	send_mail, MailAttachment, InlineImage, get_mail_backend, build_email_message, render_verification_email, render_password_reset_email, render_account_recovery_email, render_two_factor_reset_email, render_two_factor_disabled_notice_email
 파일 스토리지	strelka.storages	get_storage_backend, get_upload_settings, plan_upload_policy, inspect_magic_bytes, validate_structured_text, process_image_bytes, parse_http_range, sanitize_filename
 로거	strelka.loggers	Logger (Logger.loggers.get("business" | "db" | "auth" | "api" | "mail" | "task" | ...))
 알림(Slack)	strelka.notifications	send_notification, emit_monitoring_alert, get_notifications_status, validate_notifications_config
@@ -316,9 +316,23 @@ Files 스타터	/files	업로드·다운로드·Range 스트리밍·썸네일·�
 
     스캐폴딩된 views/admins/__init__.py가 admin_page, 프로젝트 로컬 admin_layout(ADMIN_MENU_ITEMS 자동 주입), scroll_to_hash, KpiCardItem, render_kpi_cards, render_kpi_skeleton, render_card_skeleton, render_table_skeleton, render_loading_spinner, loading_scope, set_loading, ui, t 등을 재노출합니다(@admin_page("/orders", ...) -> 실제 URL /admins/orders, 기본 roles=("admin",)).
 
-    레이아웃 Footer / Header 확장 (service_layout, sidebar_layout, service_dashboard_layout, admin_layout):
+    레이아웃 Footer / Header / Sidebar 확장 (render_header, render_sidebar, service_layout, sidebar_layout, service_dashboard_layout, admin_layout):
 
-        sidebar_layout / service_dashboard_layout / admin_layout은 bottom_corner=True(데스크톱 좌측 사이드바 전체 높이 유지 + 콘텐츠 영역 기준 반응형 Footer 배치) 및 show_footer=False(페이지별 선택 또는 프로젝트 래퍼 기본값), footer_text, footer_class, show_powered_by=True, footer_links, footer_slot, header_right_slot을 지원합니다.
+        sidebar_layout / service_dashboard_layout / admin_layout은 bottom_corner=True(데스크톱 좌측 사이드바 전체 높이 유지 + 콘텐츠 영역 기준 반응형 Footer 배치) 및 show_footer=False(페이지별 선택 또는 프로젝트 래퍼 기본값), footer_text, footer_class, show_powered_by=True, footer_links, footer_slot, header_right_slot, sidebar_top_slot, sidebar_bottom_slot을 지원합니다. 반환 핸들(SidebarLayoutHandle, AdminLayoutHandle 별칭)은 header, drawer, container, footer 속성을 노출합니다(ServiceLayoutHandle: header, container, footer).
+
+        사이드바 커스텀 슬롯(sidebar_top_slot, sidebar_bottom_slot): render_sidebar(), sidebar_layout(), service_dashboard_layout(), admin_layout()에서 Callable[[], Any] | None = None 인자로 제공합니다. sidebar_top_slot은 브랜드 제목 바로 아래·메뉴 목록 위에, sidebar_bottom_slot은 메뉴 목록 아래·하단 뒤로가기 버튼 구분선 위에 렌더링됩니다(내부 DOM move() 우회 불필요). 기본 사이드바 배경이 bg-slate-900 어두운 톤이므로, 슬롯 내부 위젯(ui.select, ui.input 등)은 라이트 모드에서도 자연스럽게 보이도록 dark prop(.props("dark outlined dense")) 사용을 권장합니다.
+
+        헤더 슬롯 통일 및 렌더링 위치: 모든 레이아웃 래퍼(service_layout, sidebar_layout, service_dashboard_layout, admin_layout)는 header_right_slot으로 통일되어 있으며, 저수준 render_header()만 기존 left_slot / right_slot을 유지합니다(service_layout은 내부적으로 header_right_slot → render_header(right_slot=...) 연결). 렌더링 순서는 기존 코어 기준을 유지합니다:
+
+            게스트(render_header / service_layout): [header_right_slot] [테마 전환] [언어 전환] [로그인] [회원가입]
+
+            로그인(render_header / service_layout): [header_right_slot] [테마 전환] [언어 전환] [사용자명] [대시보드] [계정 설정] [관리자] [로그아웃]
+
+            로그인(sidebar_layout / service_dashboard_layout / admin_layout): [header_right_slot] [테마 전환] [언어 전환] [사용자명] [계정 설정] [관리자] [로그아웃]
+
+        게스트 인증 버튼 개별 제어(render_header, service_layout): show_auth_actions: bool | None = None 외에 show_signin_action: bool | None = None, show_signup_action: bool | None = None을 지원합니다. 개별 인자(True/False)가 우선하고, None일 때만 show_auth_actions → 등록 경로(/signin, /signup) 자동 감지로 폴백합니다. (회원가입이 없는 내부 전용 앱은 show_signup_action=False로 로그인 버튼만 남길 수 있습니다. sidebar_layout에는 게스트 인증 버튼이 없습니다.)
+
+        헤더 "관리자" 링크 공식 옵션(render_header, service_layout, sidebar_layout, service_dashboard_layout, admin_layout): show_admin_link: bool | None = None, admin_path: str = "/admins", admin_label: str | None = None(기본값 기존 t("nav.admin", request=request)). show_admin_link=None이면 로그인 상태 + user_has_role(user, "admin") + admin_path 등록 여부(끝 슬래시 정규화)로 자동 노출하며, True/False로 명시 제어할 수 있습니다. admin_layout은 중복 노출 방지를 위해 기본값이 show_admin_link=False입니다.
 
         render_footer()는 API 문서 고정 링크를 포함하지 않으며, footer_slot 콜백 전달 시 ui.footer(...) 내부에서 단독 렌더링됩니다. render_footer의 links와 render_header의 nav_items는 new_tab, roles, permissions 필터링(비로그인 게스트 포함)을 동일하게 지원합니다.
 
@@ -469,6 +483,8 @@ settings.py에 명시한 키만 strelka.conf.defaults.FRAMEWORK_DEFAULTS와 deep
     TASKS / DB_BACKUP / MAIL / UPLOAD / CORS / I18N / LOGGERS: 모두 기본값 내장 (strelka config list / strelka config get으로 키·병합 결과 확인)
 
         MAIL["backend"] = "console"(기본값)일 때 인증 코드 등 발송 내역은 터미널 stdout과 MAIL_LOGGER(/admins/system-logs mail 채널) 양쪽에 기록됩니다.
+
+        인증 메일 템플릿 재사용 (strelka.mails / strelka.mails.templates): 이메일 인증·비밀번호 재설정·계정 복구·2FA 해제 요청·2FA 해제 알림 5종은 코어 내장 템플릿(render_*_email, mail.* i18n, service_name / recipient_name / logo_cid / locale / include_token 지원)을 제공하며 strelka.authentications 서비스도 이를 직접 호출합니다. 의도적인 브랜딩/레이아웃 교체가 아니라면 인증 메일 HTML을 프로젝트에 중복 생성하지 마세요. (범용 업무 메일용 베이스 레이아웃 빌더는 없으므로 인증 외 메일은 프로젝트별 HTML을 작성해 send_mail(..., html=...)로 발송.)
 
         UPLOAD의 allowed_extensions(내부 카테고리 리스트)나 blocked_extensions는 리스트 교체 방식으로 병합되므로 기본 목록을 유지하며 확장하려면 DEFAULT_ALLOWED_EXTENSIONS / DEFAULT_BLOCKED_EXTENSIONS를 펼쳐서([*DEFAULT_..., ...]) 지정하세요.
 

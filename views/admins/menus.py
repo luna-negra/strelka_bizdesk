@@ -31,6 +31,20 @@ ADMIN_MENU_ITEMS: list[dict[str, Any]] = [
         "icon": "dashboard",
     },
     {
+        "label_key": "businesses.admin_menu_group",
+        "label": "Biz Desk 관리",
+        "icon": "business_center",
+        "children": [
+            {
+                "label_key": "businesses.admin_menu",
+                "label": "사업·업종 관리",
+                "path": "/admins/businesses",
+                "icon": "storefront",
+                "permissions": ("admin.businesses.view",),
+            },
+        ],
+    },
+    {
         "label_key": "admin.menu.accounts",
         "label": "계정 관리",
         "icon": "manage_accounts",

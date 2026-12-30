@@ -41,6 +41,10 @@ from strelka.exceptions import (
 from strelka.loggers import Logger
 from models.users import Users
 from . import get_storage_db
+from .account_security import (
+    assert_user_allowed_to_signin,
+    reconcile_admin_accounts,
+)
 
 AUTH_LOGGER = Logger.loggers.get("auth")
 
@@ -78,12 +82,14 @@ async def find_user_by_email_with_auth_updater(email: str):
 
 
 async def signin_with_token(email: str, password: str) -> TokenResponse | TwoFactorChallengeResponse:
+    await reconcile_admin_accounts(notify=True)
     user, on_user_updated = await find_user_by_email_with_auth_updater(email)
     verified_user = await auth_service.authenticate_user(
         user=user,
         plain_password=password,
         on_user_updated=on_user_updated,
     )
+    assert_user_allowed_to_signin(verified_user)
     if should_require_two_factor(verified_user):
         return await two_factor_challenge_service.issue(
             str(verified_user.id),
@@ -97,12 +103,14 @@ async def signin_for_session(
     email: str,
     password: str,
 ) -> tuple[AuthUserResponse, str] | TwoFactorChallengeResponse:
+    await reconcile_admin_accounts(notify=True)
     user, on_user_updated = await find_user_by_email_with_auth_updater(email)
     verified_user = await auth_service.authenticate_user(
         user=user,
         plain_password=password,
         on_user_updated=on_user_updated,
     )
+    assert_user_allowed_to_signin(verified_user)
     if should_require_two_factor(verified_user):
         return await two_factor_challenge_service.issue(
             str(verified_user.id),
@@ -123,6 +131,7 @@ async def verify_two_factor_for_token(payload: TwoFactorVerifyRequest) -> TokenR
         find_user_by_id,
         payload.code,
     )
+    assert_user_allowed_to_signin(user)
     return await auth_service.complete_token_signin(user)
 
 
@@ -137,6 +146,7 @@ async def verify_two_factor_for_session(payload: TwoFactorVerifyRequest) -> tupl
         find_user_by_id,
         payload.code,
     )
+    assert_user_allowed_to_signin(user)
     return await auth_service.complete_session_signin(user)
 
 
@@ -256,7 +266,7 @@ async def confirm_two_factor_reset(payload: TwoFactorResetConfirmRequest) -> Act
 
     return ActionStatusResponse(
         success=True,
-        message="Two-factor authentication has been disabled. Please sign in with your password.",
+        message="Two-factor authentication has been reset. Please sign in and enroll 2FA again.",
     )
 
 

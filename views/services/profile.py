@@ -6,18 +6,25 @@ from strelka.authentications import (
     TwoFactorConfirmRequest,
     TwoFactorDisableRequest,
     TwoFactorSetupRequest,
+    is_email_verification_required,
     is_two_factor_enabled,
 )
 from strelka.exceptions import ServiceError, ServiceUnavailableError
 from strelka.loggers import Logger
 from strelka.views import extract_error_message
-from schemas.users import UserProfileUpdateRequest, UserWithdrawRequest
+from schemas.users import (
+    EmailVerificationCodeConfirmRequest,
+    UserProfileUpdateRequest,
+    UserWithdrawRequest,
+)
 from services.auth import signout_all_devices
 from services.users import (
     change_password,
+    confirm_my_email_verification,
     confirm_two_factor,
     disable_two_factor,
     get_my_profile,
+    send_my_email_verification_code,
     setup_two_factor,
     update_my_profile,
     withdraw_account,
@@ -40,10 +47,14 @@ AUTH_LOGGER = Logger.loggers.get("auth")
 
 
 @service_page("/profile", auth_required=True)
-async def profile_page(request: Request):
+async def profile_page(request: Request, require_2fa: str = "", require_email_verify: str = ""):
     user = get_request_user(request)
     if user is None:
         return
+    force_2fa_param = require_2fa.strip().lower() in ("1", "true", "yes")
+    _ = require_email_verify.strip().lower() in ("1", "true", "yes")
+    dialog_state = {"auto_opened": False}
+    email_verify_state = {"code_sent": False}
 
     with service_layout(title=t("common.brand", request=request), request=request) as layout:
         layout.container.classes("max-w-3xl")
@@ -76,6 +87,32 @@ async def profile_page(request: Request):
 
             content_container.clear()
             with content_container:
+                email_verify_app_enabled = is_email_verification_required()
+                must_verify_email = email_verify_app_enabled and profile.email_verified_at is None
+                must_enroll_2fa = is_two_factor_enabled() and not profile.two_factor_enabled
+                if must_verify_email:
+                    with ui.card().classes("w-full p-4 border-2 border-amber-400 bg-amber-50"):
+                        with ui.row().classes("w-full items-center gap-3 no-wrap"):
+                            ui.icon("mark_email_unread", color="warning").classes("text-2xl shrink-0")
+                            with ui.column().classes("gap-0.5"):
+                                ui.label(t("profile.email_verify_required_title", request=request)).classes(
+                                    "text-sm font-bold text-amber-900"
+                                )
+                                ui.label(t("profile.email_verify_required_desc", request=request)).classes(
+                                    "text-xs text-amber-800"
+                                )
+                if must_enroll_2fa:
+                    with ui.card().classes("w-full p-4 border-2 border-amber-400 bg-amber-50"):
+                        with ui.row().classes("w-full items-center gap-3 no-wrap"):
+                            ui.icon("security", color="warning").classes("text-2xl shrink-0")
+                            with ui.column().classes("gap-0.5"):
+                                ui.label(t("profile.two_factor_required_title", request=request)).classes(
+                                    "text-sm font-bold text-amber-900"
+                                )
+                                ui.label(t("profile.two_factor_required_desc", request=request)).classes(
+                                    "text-xs text-amber-800"
+                                )
+
                 # 1. Profile Edit Card
                 with ui.card().classes("w-full p-6 shadow-sm border border-slate-200 bg-white"):
                     ui.label(t("profile.basic_info", request=request)).classes("text-lg font-semibold text-slate-900 mb-4")
@@ -110,7 +147,14 @@ async def profile_page(request: Request):
                     nickname_input.on("keydown.enter", handle_update_profile)
 
                     with ui.row().classes("w-full justify-between items-center"):
-                        ui.label(t("profile.role_label", request=request, role=profile.role)).classes("text-xs text-slate-500")
+                        acct_badge = (
+                            t("admin_users.primary_admin_badge", request=request)
+                            if profile.is_primary_admin
+                            else t("admin_users.backup_account_badge", request=request)
+                        )
+                        ui.label(
+                            f"{t('profile.role_label', request=request, role=profile.role)} · {acct_badge}"
+                        ).classes("text-xs text-slate-500")
                         save_profile_btn = ui.button(t("profile.save_info", request=request), on_click=handle_update_profile).props(
                             "color=primary no-caps"
                         )
@@ -200,6 +244,124 @@ async def profile_page(request: Request):
                         pw_submit_btn = ui.button(t("profile.pw_submit", request=request), on_click=handle_change_password).props(
                             "color=primary no-caps"
                         )
+
+                # 2a. Email Reception Verification Card (shown only when settings.AUTH["require_email_verification"] is True)
+                if email_verify_app_enabled:
+                    with ui.card().classes("w-full p-6 shadow-sm border border-slate-200 bg-white"):
+                        with ui.row().classes("w-full items-center justify-between gap-2 mb-2"):
+                            ui.label(t("profile.email_verify_section", request=request)).classes(
+                                "text-lg font-semibold text-slate-900"
+                            )
+                            if profile.email_verified_at is not None:
+                                ui.label(t("profile.email_verify_status_on", request=request)).classes(
+                                    "text-xs font-semibold px-2.5 py-1 rounded bg-emerald-50 text-emerald-700 border border-emerald-200"
+                                )
+                            else:
+                                ui.label(t("profile.email_verify_status_off", request=request)).classes(
+                                    "text-xs font-medium px-2.5 py-1 rounded bg-amber-50 text-amber-800 border border-amber-200"
+                                )
+
+                        ui.label(
+                            t("profile.email_verify_desc", request=request, email=str(profile.email))
+                        ).classes("text-xs text-slate-500 mb-4")
+
+                        if profile.email_verified_at is not None:
+                            verified_at_text = profile.email_verified_at.strftime("%Y-%m-%d %H:%M")
+                            ui.label(
+                                t("profile.email_verify_verified_since", request=request, dt=verified_at_text)
+                            ).classes("text-xs text-slate-600")
+                        else:
+                            ev_error = ui.label("").classes("text-xs text-red-600 mb-2")
+                            ev_error.visible = False
+
+                            ev_sent_notice = ui.label(
+                                t("profile.email_verify_sent_notice", request=request, email=str(profile.email))
+                            ).classes("text-xs text-emerald-700 mb-3")
+                            ev_sent_notice.visible = bool(email_verify_state["code_sent"])
+
+                            async def handle_send_email_verify():
+                                ev_error.visible = False
+                                try:
+                                    with loading_scope(ev_send_btn):
+                                        await send_my_email_verification_code(user.id)
+                                except ServiceError as exc:
+                                    msg = extract_error_message(exc, request=request)
+                                    ev_error.text = msg
+                                    ev_error.visible = True
+                                    if isinstance(exc, ServiceUnavailableError):
+                                        notify_error(msg, request=request)
+                                    return
+                                except Exception as exc:
+                                    if AUTH_LOGGER:
+                                        AUTH_LOGGER.error(f"unexpected error sending email verification code: {exc}")
+                                    msg = extract_error_message(
+                                        exc,
+                                        fallback=t("common.error_generic", request=request),
+                                        request=request,
+                                    )
+                                    ev_error.text = msg
+                                    ev_error.visible = True
+                                    notify_error(msg, request=request)
+                                    return
+
+                                email_verify_state["code_sent"] = True
+                                ev_sent_notice.visible = True
+                                ev_send_btn.text = t("profile.email_verify_resend_btn", request=request)
+                                notify_success(t("profile.email_verify_sent_msg", request=request))
+
+                            async def handle_confirm_email_verify():
+                                ev_error.visible = False
+                                try:
+                                    payload = EmailVerificationCodeConfirmRequest(
+                                        code=(ev_code_input.value or "").strip()
+                                    )
+                                    with loading_scope(ev_confirm_btn):
+                                        await confirm_my_email_verification(user.id, payload)
+                                except (ValidationError, ServiceError) as exc:
+                                    msg = extract_error_message(exc, request=request)
+                                    ev_error.text = msg
+                                    ev_error.visible = True
+                                    if isinstance(exc, ServiceUnavailableError):
+                                        notify_error(msg, request=request)
+                                    return
+                                except Exception as exc:
+                                    if AUTH_LOGGER:
+                                        AUTH_LOGGER.error(f"unexpected error confirming email verification code: {exc}")
+                                    msg = extract_error_message(
+                                        exc,
+                                        fallback=t("common.error_generic", request=request),
+                                        request=request,
+                                    )
+                                    ev_error.text = msg
+                                    ev_error.visible = True
+                                    notify_error(msg, request=request)
+                                    return
+
+                                email_verify_state["code_sent"] = False
+                                notify_success(t("profile.email_verify_done_msg", request=request))
+                                await load_profile()
+
+                            with ui.row().classes("w-full items-center gap-3 flex-wrap"):
+                                ev_code_input = ui.input(
+                                    t("profile.email_verify_code_label", request=request),
+                                    placeholder="123456",
+                                ).props("outlined dense maxlength=12 inputmode=numeric autocomplete=one-time-code").classes(
+                                    "w-48"
+                                )
+                                ev_code_input.on("keydown.enter", handle_confirm_email_verify)
+                                ev_confirm_btn = ui.button(
+                                    t("profile.email_verify_confirm_btn", request=request),
+                                    on_click=handle_confirm_email_verify,
+                                ).props("color=primary no-caps")
+                                ev_send_btn = ui.button(
+                                    t(
+                                        "profile.email_verify_resend_btn"
+                                        if email_verify_state["code_sent"]
+                                        else "profile.email_verify_send_btn",
+                                        request=request,
+                                    ),
+                                    on_click=handle_send_email_verify,
+                                ).props("outline color=primary no-caps")
 
                 # 2b. Two-Factor Authentication (2FA) Card (shown only when settings.AUTH["two_factor_enabled"] is True)
                 if is_two_factor_enabled():
@@ -434,6 +596,9 @@ async def profile_page(request: Request):
                                     t("profile.two_factor_enable_btn", request=request),
                                     on_click=open_setup_2fa_dialog,
                                 ).props("color=primary no-caps")
+                                if force_2fa_param and not must_verify_email and not dialog_state["auto_opened"]:
+                                    dialog_state["auto_opened"] = True
+                                    ui.timer(0.15, open_setup_2fa_dialog, once=True)
 
                 # 3. Session Management Card (Orange Border)
                 with ui.card().classes("w-full p-6 shadow-sm border-2 border-orange-400 bg-white"):
@@ -540,9 +705,17 @@ async def profile_page(request: Request):
                             ui.label(t("profile.withdraw_notice_title", request=request)).classes(
                                 "text-sm font-medium text-red-800"
                             )
-                            ui.label(t("profile.withdraw_notice_desc", request=request)).classes("text-xs text-red-700/80")
-                        ui.button(t("profile.withdraw_btn", request=request), on_click=open_withdraw_dialog).props(
-                            "color=negative no-caps"
-                        )
+                            notice_text = (
+                                t("profile.withdraw_primary_protected", request=request)
+                                if profile.is_primary_admin
+                                else t("profile.withdraw_notice_desc", request=request)
+                            )
+                            ui.label(notice_text).classes("text-xs text-red-700/80")
+                        withdraw_btn = ui.button(
+                            t("profile.withdraw_btn", request=request),
+                            on_click=open_withdraw_dialog,
+                        ).props("color=negative no-caps")
+                        if profile.is_primary_admin:
+                            withdraw_btn.enabled = False
 
         ui.timer(0.01, load_profile, once=True)

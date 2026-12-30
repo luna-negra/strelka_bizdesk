@@ -19,6 +19,16 @@ class UserProfileResponse(BaseModel):
     two_factor_enabled_at: datetime | None = None
     last_access_dt: datetime | None = None
     created_at: datetime
+    is_primary_admin: bool = False
+    approval_status: str = "pending"
+    approved_by: str | None = None
+    approved_at: datetime | None = None
+    approval_note: str | None = None
+    email_verified_at: datetime | None = None
+
+
+class EmailVerificationCodeConfirmRequest(BaseModel):
+    code: str = Field(min_length=4, max_length=12)
 
 
 class UserProfileUpdateRequest(BaseModel):

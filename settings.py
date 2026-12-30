@@ -23,7 +23,7 @@ SECRET_KEY: str = os.getenv("SECRET_KEY", "")
 
 # [ APPLICATION ]
 # Application display name shown in service header, browser tab, API docs, and "{APP_NAME} Admin" sidebar.
-APP_NAME: str = "bizdesk"
+APP_NAME: str = "Biz Desk"
 # Lowercase namespace key used as default prefix for AUTH Redis keys, session cookie/id, and ACCESS_CONTROL keys.
 APP_KEY: str = "bizdesk"
 
@@ -82,23 +82,19 @@ NICEGUI: dict = {
 # - mode / sentinels / service_name : Redis mode ("standalone" | "sentinel" | "cluster")
 # - connect_retries / connect_retry_delay / required : startup container-boot retry & optional non-fatal DB flag
 DATABASES: dict = {
-    "storage": {
-        "db_type": "sqlite",  # postgresql | mysql | sqlite | mongodb | redis
-        "db_name": os.getenv("DB_STORAGE_DBNAME") or "app.db",
-    },
     # Example PostgreSQL storage:
-    # "storage": {
-    #     "db_type": "postgresql",
-    #     "host": os.getenv("DB_STORAGE_HOST") or "127.0.0.1",
-    #     "port": int(os.getenv("DB_STORAGE_PORT") or "5432"),
-    #     "username": os.getenv("DB_STORAGE_USERNAME") or None,
-    #     "password": os.getenv("DB_STORAGE_PASSWORD") or None,
-    #     "db_name": os.getenv("DB_STORAGE_DBNAME") or "bizdesk",
-    #     "pool_pre_ping": True,
-    #     "pool_recycle": 1800,
-    #     "connect_retries": 3,
-    #     "connect_retry_delay": 1.5,
-    # },
+     "storage": {
+         "db_type": "postgresql",
+         "host": os.getenv("DB_STORAGE_HOST") or "127.0.0.1",
+         "port": int(os.getenv("DB_STORAGE_PORT") or "5432"),
+         "username": os.getenv("DB_STORAGE_USERNAME") or None,
+         "password": os.getenv("DB_STORAGE_PASSWORD") or None,
+         "db_name": os.getenv("DB_STORAGE_DBNAME") or "bizdesk",
+         "pool_pre_ping": True,
+         "pool_recycle": 1800,
+         "connect_retries": 3,
+         "connect_retry_delay": 1.5,
+     },
     "cache": {
         "db_type": "redis",  # Required for AUTH tokens, sessions, and OTP/reset codes
         "host": os.getenv("DB_CACHE_HOST") or "127.0.0.1",
@@ -110,17 +106,17 @@ DATABASES: dict = {
         "connect_retries": 3,
         "connect_retry_delay": 1.5,
     },
-    # "audit": {
-    #     "db_type": "mongodb",
-    #     "host": os.getenv("DB_AUDIT_HOST") or "127.0.0.1",
-    #     "port": int(os.getenv("DB_AUDIT_PORT") or "27017"),
-    #     "username": os.getenv("DB_AUDIT_USERNAME") or None,
-    #     "password": os.getenv("DB_AUDIT_PASSWORD") or None,
-    #     "db_name": os.getenv("DB_AUDIT_DBNAME") or "bizdesk_audit",
-    #     "auth_source": os.getenv("DB_AUDIT_AUTH_SOURCE") or "admin",
-    #     "connect_retries": 3,
-    #     "connect_retry_delay": 1.5,
-    # },
+    "audit": {
+        "db_type": "mongodb",
+        "host": os.getenv("DB_AUDIT_HOST") or "127.0.0.1",
+        "port": int(os.getenv("DB_AUDIT_PORT") or "27017"),
+        "username": os.getenv("DB_AUDIT_USERNAME") or None,
+        "password": os.getenv("DB_AUDIT_PASSWORD") or None,
+        "db_name": os.getenv("DB_AUDIT_DBNAME") or "bizdesk_audit",
+        "auth_source": os.getenv("DB_AUDIT_AUTH_SOURCE") or "admin",
+        "connect_retries": 3,
+        "connect_retry_delay": 1.5,
+    },
 }
 
 # [ AUTH ]
@@ -148,7 +144,7 @@ DATABASES: dict = {
 # - oauth: optional pluggable OAuth 2.0 social login config (default: enabled=False); configure only desired providers under oauth.providers.
 AUTH: dict = {
     "require_email_verification": True,
-    "two_factor_enabled": False,
+    "two_factor_enabled": True,
     "session_cookie_https_only": False,
     "app_base_url": os.getenv("APP_BASE_URL") or None,
     # "two_factor_issuer": None,
@@ -182,7 +178,7 @@ AUTH: dict = {
 # - from_email / from_name: default sender identity
 # - timeout: SMTP operation timeout in seconds
 MAIL: dict = {
-    "backend": "console",  # switch to "smtp" in production
+    "backend": "smtp",  # switch to "smtp" in production
     "host": os.getenv("MAIL_HOST") or "localhost",
     "port": int(os.getenv("MAIL_PORT") or "587"),
     "username": os.getenv("MAIL_USERNAME") or None,
@@ -224,7 +220,7 @@ LOGGERS: dict = {
     # "api": {"level": "info", "handler": []},
     # "business": {"level": "info", "handler": []},
     # "middleware": {"level": "info", "handler": []},
-    # "mail": {"level": "info", "handler": []},
+    "mail": {"level": "info", "handler": ["stream"]},
 }
 
 # [ AUDIT_LOG ]

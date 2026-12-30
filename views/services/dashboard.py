@@ -21,8 +21,7 @@ from . import (
 AUTH_LOGGER = Logger.loggers.get("auth")
 
 
-@service_page("/dashboard", auth_required=True)
-async def service_dashboard_page(request: Request):
+async def render_service_dashboard(request: Request) -> None:
     user = get_request_user(request)
     if user is None:
         return
@@ -127,3 +126,8 @@ async def service_dashboard_page(request: Request):
         refresh_btn.on_click(load_profile)
         render_skeletons()
         ui.timer(0.01, load_profile, once=True)
+
+
+@service_page("/dashboard", auth_required=True)
+async def service_dashboard_page(request: Request):
+    await render_service_dashboard(request)

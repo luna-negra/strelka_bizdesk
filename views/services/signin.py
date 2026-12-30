@@ -1,21 +1,17 @@
 # import modules
-import re
-from urllib.parse import quote
 from fastapi import Request
 from pydantic import ValidationError
 from strelka.authentications import (
     TwoFactorChallengeResponse,
     TwoFactorResetRequest,
     TwoFactorVerifyRequest,
-    get_enabled_oauth_providers,
-    is_email_verification_required,
-    is_oauth_enabled,
     is_two_factor_enabled,
 )
 from strelka.exceptions import ServiceError, ServiceUnavailableError
 from strelka.loggers import Logger
 from strelka.views import extract_error_message
 from schemas.auth import SigninRequestWithEmail
+from services.account_security import get_account_setup_redirect_url
 from services.auth import (
     request_two_factor_reset,
     signin_for_session,
@@ -26,7 +22,6 @@ from . import (
     loading_scope,
     notify_error,
     notify_info,
-    render_oauth_buttons,
     sanitize_next_url,
     service_layout,
     service_page,
@@ -35,36 +30,21 @@ from . import (
 )
 
 AUTH_LOGGER = Logger.loggers.get("auth")
-_ERROR_CODE_RE = re.compile(r"^[A-Z0-9_]+$")
 
 
 @service_page("/signin", guest_only=True)
 def signin_page(
     request: Request,
     next: str = "/",
-    oauth_error: str = "",
-    oauth_2fa: str = "",
 ):
     safe_next = sanitize_next_url(next, default="/")
-    verify_enabled = is_email_verification_required()
     two_factor_app_enabled = is_two_factor_enabled()
-    oauth_providers = get_enabled_oauth_providers() if is_oauth_enabled() else []
-    cleaned_oauth_error = oauth_error.strip().upper() if oauth_error else ""
-    initial_oauth_error = (
-        t(
-            f"errors.{cleaned_oauth_error}",
-            request=request,
-            default=t("auth.signin_fallback_error", request=request),
-        )
-        if cleaned_oauth_error and _ERROR_CODE_RE.match(cleaned_oauth_error)
-        else ""
-    )
 
     with service_layout(title=t("common.brand", request=request), request=request, show_footer=False) as layout:
         layout.container.classes("items-center justify-center min-h-[75vh]")
 
         with ui.card().classes("w-full max-w-md p-8 shadow-sm border border-slate-200 bg-white") as card:
-            challenge_state = {"token": oauth_2fa.strip(), "email": ""}
+            challenge_state = {"token": "", "email": ""}
 
             def render_signin_form(initial_error: str = "") -> None:
                 card.clear()
@@ -85,23 +65,8 @@ def signin_page(
                     error_label = ui.label(initial_error).classes("text-sm text-red-600 mb-3")
                     error_label.visible = bool(initial_error)
 
-                    def _build_verify_url() -> str:
-                        entered_email = (email_input.value or "").strip()
-                        if entered_email:
-                            return f"/signup?mode=verify&email={quote(entered_email)}"
-                        return "/signup?mode=verify"
-
-                    verify_action_row = ui.row().classes("w-full items-center justify-end -mt-1 mb-3")
-                    verify_action_row.visible = False
-                    with verify_action_row:
-                        ui.button(
-                            t("auth.verify_email_arrow", request=request),
-                            on_click=lambda: ui.navigate.to(_build_verify_url()),
-                        ).props("flat dense no-caps color=primary").classes("text-xs font-medium")
-
                     async def handle_signin():
                         error_label.visible = False
-                        verify_action_row.visible = False
                         entered_email = (email_input.value or "").strip()
                         challenge_state["email"] = entered_email
                         try:
@@ -115,8 +80,9 @@ def signin_page(
                                 challenge_state["token"] = result.challenge_token
                                 render_totp_form()
                                 return
-                            _, session_id = result
-                            await complete_nicegui_signin(session_id, next_url=safe_next)
+                            user_info, session_id = result
+                            target_next = await get_account_setup_redirect_url(user_info.id) or safe_next
+                            await complete_nicegui_signin(session_id, next_url=target_next)
                         except (ValidationError, ServiceError) as exc:
                             msg = extract_error_message(
                                 exc,
@@ -125,12 +91,6 @@ def signin_page(
                             )
                             error_label.text = msg
                             error_label.visible = True
-                            if (
-                                verify_enabled
-                                and isinstance(exc, ServiceError)
-                                and getattr(exc, "code", None) == "ACCOUNT_INACTIVE"
-                            ):
-                                verify_action_row.visible = True
                             if isinstance(exc, ServiceUnavailableError):
                                 notify_error(msg, request=request)
                         except Exception as exc:
@@ -151,26 +111,17 @@ def signin_page(
                         "color=primary no-caps"
                     ).classes("w-full py-2 mb-4")
 
-                    render_oauth_buttons(
-                        oauth_providers,
-                        next_url=safe_next,
-                        request=request,
-                        margin_bottom_class="mb-4",
-                    )
-
-                    with ui.row().classes("w-full justify-between text-xs text-slate-500 flex-wrap gap-2"):
-                        ui.link(t("nav.signup", request=request), "/signup").classes("text-blue-600 no-underline")
-                        with ui.row().classes("gap-3 flex-wrap"):
-                            ui.link(t("auth.find_password", request=request), "/reset-password").classes(
+                    with ui.row().classes("w-full justify-end text-xs text-slate-500 flex-wrap gap-3"):
+                        ui.link(t("auth.find_password", request=request), "/reset-password").classes(
+                            "text-slate-500 hover:text-slate-800 no-underline"
+                        )
+                        ui.link(t("auth.recover_account", request=request), "/recover-account").classes(
+                            "text-slate-500 hover:text-slate-800 no-underline"
+                        )
+                        if two_factor_app_enabled:
+                            ui.link(t("auth.disable_2fa_link", request=request), "/disable-2fa").classes(
                                 "text-slate-500 hover:text-slate-800 no-underline"
                             )
-                            ui.link(t("auth.recover_account", request=request), "/recover-account").classes(
-                                "text-slate-500 hover:text-slate-800 no-underline"
-                            )
-                            if two_factor_app_enabled:
-                                ui.link(t("auth.disable_2fa_link", request=request), "/disable-2fa").classes(
-                                    "text-slate-500 hover:text-slate-800 no-underline"
-                                )
 
             def render_totp_form() -> None:
                 card.clear()
@@ -198,8 +149,9 @@ def signin_page(
                                 code=(code_input.value or "").strip(),
                             )
                             with loading_scope(verify_btn):
-                                _, session_id = await verify_two_factor_for_session(payload)
-                            await complete_nicegui_signin(session_id, next_url=safe_next)
+                                user_info, session_id = await verify_two_factor_for_session(payload)
+                            target_next = await get_account_setup_redirect_url(user_info.id) or safe_next
+                            await complete_nicegui_signin(session_id, next_url=target_next)
                         except (ValidationError, ServiceError) as exc:
                             msg = extract_error_message(
                                 exc,
@@ -266,7 +218,5 @@ def signin_page(
                             on_click=handle_request_reset,
                         ).props("flat dense no-caps color=primary")
 
-            if challenge_state["token"]:
-                render_totp_form()
-            else:
-                render_signin_form(initial_error=initial_oauth_error)
+            render_signin_form()
+
